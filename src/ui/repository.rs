@@ -1,22 +1,33 @@
 use std::path::PathBuf;
 
 use gpui::{
-    Context, Div, IntoElement, PathPromptOptions, Render, Role, Window, div, prelude::*, rgb,
+    Context, Div, Entity, IntoElement, PathPromptOptions, Render, Role, Window, div, prelude::*,
+    rgb,
 };
 
 use crate::{
-    application::RepositorySession,
-    git::{Head, OpenError, open_repository},
+    application::{RepositorySession, open_with_history},
+    git::{Head, OpenError},
 };
 
-#[derive(Default)]
+use super::history::HistoryView;
 pub(super) struct RepositoryBar {
+    history: Entity<HistoryView>,
     session: RepositorySession,
     picker_open: bool,
     picker_failed: bool,
 }
 
 impl RepositoryBar {
+    pub(super) fn new(history: Entity<HistoryView>) -> Self {
+        Self {
+            history,
+            session: RepositorySession::default(),
+            picker_open: false,
+            picker_failed: false,
+        }
+    }
+
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
         if self.picker_open {
             return;
@@ -55,12 +66,18 @@ impl RepositoryBar {
     fn read_folder(&self, folder: PathBuf, cx: &mut Context<Self>) {
         let read = cx
             .background_executor()
-            .spawn(async move { open_repository(&folder) });
+            .spawn(async move { open_with_history(&folder) });
         cx.spawn(async move |bar, cx| {
-            let result = read.await;
+            let (metadata, history) = match read.await {
+                Ok((metadata, history)) => (Ok(metadata), Some(history)),
+                Err(error) => (Err(error), None),
+            };
             let _ = bar.update(cx, |bar, cx| {
-                if let Some(folder) = bar.session.complete_open(result) {
+                if let Some(folder) = bar.session.complete_open(metadata) {
                     bar.read_folder(folder, cx);
+                } else if let Some(history) = history {
+                    bar.history
+                        .update(cx, |view, cx| view.show_local(history, cx));
                 }
                 cx.notify();
             });

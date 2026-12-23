@@ -166,3 +166,54 @@ fn preserves_non_utf8_bytes_and_trailing_whitespace_in_the_root() {
     fixture.git(&repo, &["init", "--initial-branch=main"]);
     assert_eq!(open_repository(&repo).unwrap().root, repo);
 }
+
+#[test]
+fn reads_real_merge_topology_in_child_before_parent_order() {
+    let fixture = Fixture::new();
+    let repo = fixture.init();
+    assert!(
+        read_history(&open_repository(&repo).unwrap())
+            .unwrap()
+            .commits
+            .is_empty()
+    );
+
+    fixture.git(&repo, &["commit", "--allow-empty", "-m", "Common root"]);
+    fixture.git(&repo, &["switch", "-c", "topic"]);
+    fixture.git(&repo, &["commit", "--allow-empty", "-m", "Topic change"]);
+    fixture.git(&repo, &["switch", "main"]);
+    fixture.git(&repo, &["commit", "--allow-empty", "-m", "Main change"]);
+    fixture.git(&repo, &["merge", "--no-ff", "topic", "-m", "Merge topic"]);
+
+    let snapshot = open_repository(&repo).unwrap();
+    fixture.git(&repo, &["commit", "--allow-empty", "-m", "Newer commit"]);
+
+    let page = read_history(&snapshot).unwrap();
+    assert!(!page.truncated);
+    assert_eq!(page.commits.len(), 4);
+    let merge = &page.commits[0];
+    assert_eq!(merge.subject, "Merge topic");
+    assert_eq!(merge.author, "GitVee Tests");
+    assert_eq!(merge.parents.len(), 2);
+    let parent_subjects: Vec<_> = merge
+        .parents
+        .iter()
+        .map(|id| {
+            page.commits[1..]
+                .iter()
+                .find(|commit| &commit.id == id)
+                .unwrap()
+                .subject
+                .as_str()
+        })
+        .collect();
+    assert_eq!(parent_subjects, ["Main change", "Topic change"]);
+
+    let (_, history) = crate::application::open_with_history(&repo).unwrap();
+    let history = history.unwrap();
+    assert_eq!(history.graph.len(), 5);
+    let rows = history.graph.rows_in(0..2);
+    assert_eq!(rows[0].commit.subject, "Newer commit");
+    assert_eq!(rows[1].commit.parents.len(), 2);
+    assert_eq!(rows[1].commit.short_id.as_deref(), Some(&merge.id[..12]));
+}

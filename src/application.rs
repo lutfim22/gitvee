@@ -1,6 +1,72 @@
-use std::path::PathBuf;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
-use crate::git::{OpenError, Repository};
+use crate::{
+    git::{HistoryError, HistoryPage, OpenError, Repository, open_repository, read_history},
+    graph::{Author, Commit, History},
+};
+
+pub(crate) struct LocalHistory {
+    pub(crate) graph: History,
+    pub(crate) truncated: bool,
+}
+
+pub(crate) fn open_with_history(
+    folder: &Path,
+) -> Result<(Repository, Result<LocalHistory, HistoryError>), OpenError> {
+    let repository = open_repository(folder)?;
+    let history = read_history(&repository).and_then(layout_page);
+    Ok((repository, history))
+}
+
+fn layout_page(page: HistoryPage) -> Result<LocalHistory, HistoryError> {
+    // Keep topology IDs separate from the abbreviated hashes displayed in the UI.
+    let mut ids = HashMap::new();
+    let mut id_for = |oid: &str| {
+        let next = ids.len();
+        *ids.entry(oid.to_owned()).or_insert(next)
+    };
+    let commits = page
+        .commits
+        .into_iter()
+        .map(|record| {
+            let id = id_for(&record.id);
+            let mut parents = Vec::with_capacity(record.parents.len());
+            for parent in &record.parents {
+                let parent = id_for(parent);
+                if !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+            }
+            let initials: String = record
+                .author
+                .split_whitespace()
+                .filter_map(|word| word.chars().next())
+                .filter(|initial| !initial.is_control())
+                .take(2)
+                .flat_map(char::to_uppercase)
+                .take(2)
+                .collect();
+            Commit {
+                id,
+                parents,
+                author: Author {
+                    name: record.author.into(),
+                    initials: initials.into(),
+                },
+                subject: record.subject.into(),
+                short_id: Some(record.id[..12].to_owned()),
+            }
+        })
+        .collect();
+    let graph = History::layout(commits).map_err(|_| HistoryError::InvalidMetadata)?;
+    Ok(LocalHistory {
+        graph,
+        truncated: page.truncated,
+    })
+}
 
 #[derive(Default)]
 pub(crate) struct RepositorySession {
@@ -55,6 +121,7 @@ mod tests {
             active: Some(Repository {
                 root: "current".into(),
                 head: Head::Branch("main".into()),
+                revision: None,
             }),
             ..Default::default()
         };
@@ -67,6 +134,7 @@ mod tests {
             session.complete_open(Ok(Repository {
                 root: "first".into(),
                 head: Head::Branch("old".into()),
+                revision: None,
             })),
             Some("latest".into())
         );

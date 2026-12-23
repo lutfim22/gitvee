@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::{Author, Commit};
 
 pub(crate) const COMMIT_COUNT: usize = 100_000;
@@ -8,24 +10,24 @@ const SHARED_MERGE_ROW: usize = 4;
 
 const AUTHORS: [Author; 5] = [
     Author {
-        name: "Maya Ellis",
-        initials: "ME",
+        name: Cow::Borrowed("Maya Ellis"),
+        initials: Cow::Borrowed("ME"),
     },
     Author {
-        name: "Noah Chen",
-        initials: "NC",
+        name: Cow::Borrowed("Noah Chen"),
+        initials: Cow::Borrowed("NC"),
     },
     Author {
-        name: "Rani Shah",
-        initials: "RS",
+        name: Cow::Borrowed("Rani Shah"),
+        initials: Cow::Borrowed("RS"),
     },
     Author {
-        name: "Leo Martins",
-        initials: "LM",
+        name: Cow::Borrowed("Leo Martins"),
+        initials: Cow::Borrowed("LM"),
     },
     Author {
-        name: "Avery Jones",
-        initials: "AJ",
+        name: Cow::Borrowed("Avery Jones"),
+        initials: Cow::Borrowed("AJ"),
     },
 ];
 
@@ -69,8 +71,9 @@ pub(crate) fn synthetic_commits(count: usize) -> Vec<Commit> {
             Commit {
                 id,
                 parents,
-                author: AUTHORS[row % AUTHORS.len()],
-                subject,
+                author: AUTHORS[row % AUTHORS.len()].clone(),
+                subject: Cow::Borrowed(subject),
+                short_id: None,
             }
         })
         .collect()

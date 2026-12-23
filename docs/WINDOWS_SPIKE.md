@@ -41,8 +41,11 @@ This spike stores the fixture and computed segments in memory. It accepts child-
 
 1. Install Git for Windows and confirm that `git --version` works in PowerShell. If you just changed PATH, start GitVee again from a session with the updated PATH.
 2. In GitVee, click **Open Repository**. Select a disposable repository or a folder inside it. The toolbar should show the repository root and current branch. An empty repository shows **No commits yet**. A detached checkout shows **Detached HEAD** and a short commit ID.
-3. Open the picker again and cancel. The current repository should stay visible. Select a folder outside any repository and confirm that GitVee reports an error while preserving the prior selection.
-4. Resize and close the window. Check that the process exits. The **History** and **Diff** tabs continue to show the synthetic fixtures.
+3. Check that **History** shows commits from the selected checkout. Compare the newest hash and a merge with `git log --topo-order --oneline -20` in the same working tree. Open another repository and confirm its history appears at the top of the list.
+4. Open the picker again and cancel. Select a folder outside any repository and confirm that GitVee reports an error while preserving the prior selection and history.
+5. Resize and close the window. Check that the process exits. **Diff** continues to show the synthetic fixture. **History** shows its synthetic fixture on startup, before a repository has been selected.
+
+The local history view displays at most 500 commits reachable from the selected HEAD. It reads author names, subjects, commit IDs and parents from Git and keeps Git's child-before-parent order. A parent beyond the page appears as a boundary. The view uses the ancestry available in a shallow clone. Reopen the repository after an external checkout or commit to refresh. Paging and other branch tips are follow-up work.
 
 ## Diff data and viewport
 

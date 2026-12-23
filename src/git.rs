@@ -1,3 +1,7 @@
+mod history;
+
+pub(crate) use history::{HistoryError, HistoryPage, read_history};
+
 use std::{
     env, io,
     path::{Path, PathBuf},
@@ -8,6 +12,7 @@ use std::{
 pub(crate) struct Repository {
     pub(crate) root: PathBuf,
     pub(crate) head: Head,
+    pub(crate) revision: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,6 +66,15 @@ fn read_repository(git: &Path, folder: &Path) -> Result<Repository, OpenError> {
     // Read the symbolic branch independently so an unborn branch still has a name.
     let branch = run(git, &root, &["symbolic-ref", "--quiet", "HEAD"])?;
     let id = run(git, &root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    let revision = if id.status.success() {
+        Some(
+            parse_id(line(&id.stdout))
+                .ok_or(OpenError::ReadFailed)?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
     let head = match (branch.status.code(), id.status.code()) {
         (Some(0), Some(0 | 1)) => {
             let name = line(&branch.stdout)
@@ -75,11 +89,8 @@ fn read_repository(git: &Path, folder: &Path) -> Result<Repository, OpenError> {
             }
         }
         (Some(1), Some(0)) => {
-            let id = line(&id.stdout);
-            if !matches!(id.len(), 40 | 64) || !id.iter().all(u8::is_ascii_hexdigit) {
-                return Err(OpenError::ReadFailed);
-            }
-            Head::Detached(String::from_utf8_lossy(&id[..12]).into_owned())
+            let id = revision.as_ref().ok_or(OpenError::ReadFailed)?;
+            Head::Detached(id[..12].to_owned())
         }
         _ => {
             return Err(discovery_error(if branch.status.code() == Some(128) {
@@ -90,14 +101,28 @@ fn read_repository(git: &Path, folder: &Path) -> Result<Repository, OpenError> {
         }
     };
 
-    Ok(Repository { root, head })
+    Ok(Repository {
+        root,
+        head,
+        revision,
+    })
 }
 
 fn run(git: &Path, folder: &Path, args: &[&str]) -> Result<Output, OpenError> {
+    command(git, folder)
+        .args(args)
+        .output()
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound if !git.is_file() => OpenError::GitMissing,
+            _ if !folder.is_dir() => OpenError::FolderUnavailable,
+            _ => OpenError::ReadFailed,
+        })
+}
+
+fn command(git: &Path, folder: &Path) -> Command {
     let mut command = Command::new(git);
     command
         .current_dir(folder)
-        .args(args)
         .stdin(Stdio::null())
         .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -118,11 +143,15 @@ fn run(git: &Path, folder: &Path, args: &[&str]) -> Result<Output, OpenError> {
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
-    command.output().map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound if !git.is_file() => OpenError::GitMissing,
-        _ if !folder.is_dir() => OpenError::FolderUnavailable,
-        _ => OpenError::ReadFailed,
-    })
+    command
+}
+
+fn parse_id(bytes: &[u8]) -> Option<&str> {
+    if matches!(bytes.len(), 40 | 64) && bytes.iter().all(u8::is_ascii_hexdigit) {
+        std::str::from_utf8(bytes).ok()
+    } else {
+        None
+    }
 }
 
 fn discovery_error(stderr: &[u8]) -> OpenError {

@@ -1,13 +1,13 @@
-use std::{collections::HashMap, ops::Range};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 mod fixture;
 
 pub(crate) use fixture::{COMMIT_COUNT, synthetic_commits};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Author {
-    pub(crate) name: &'static str,
-    pub(crate) initials: &'static str,
+    pub(crate) name: Cow<'static, str>,
+    pub(crate) initials: Cow<'static, str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,7 +15,8 @@ pub(crate) struct Commit {
     pub(crate) id: usize,
     pub(crate) parents: Vec<usize>,
     pub(crate) author: Author,
-    pub(crate) subject: &'static str,
+    pub(crate) subject: Cow<'static, str>,
+    pub(crate) short_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +56,7 @@ pub(crate) struct History {
 }
 
 impl History {
-    /// Accepts a complete synthetic page in child-before-parent order.
+    /// Accepts a page in child-before-parent order.
     /// A parent absent from the page ends at a visible boundary.
     pub(crate) fn layout(commits: Vec<Commit>) -> Result<Self, LayoutError> {
         let mut positions = HashMap::with_capacity(commits.len());
@@ -201,10 +202,11 @@ mod tests {
             id,
             parents: parents.to_vec(),
             author: Author {
-                name: "Test Author",
-                initials: "TA",
+                name: "Test Author".into(),
+                initials: "TA".into(),
             },
-            subject: "Test commit",
+            subject: "Test commit".into(),
+            short_id: None,
         }
     }
 
