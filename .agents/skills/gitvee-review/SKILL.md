@@ -12,6 +12,7 @@ Follow the [root instructions](../../../AGENTS.md) and [project handoff](../../.
 1. Identify the issue, PR or branch, base revision, and exact head. Check the working tree and inspect the diff from the merge base. If the local checkout differs, identify the revision actually reviewed.
 2. Read the relevant acceptance criteria and [architecture guide](../../../docs/ARCHITECTURE.md). Distinguish the current phase from proposed future work.
 3. Check the applicable language and commit attribution rules. Verify the final trailer block on each materially AI-assisted commit using the actual contributing model when known.
+4. When a PR is meant to close an issue, compare its changes with the acceptance criteria. Check for `Closes #N` and verify that GitHub recognizes the closing reference. A partial contribution should use a plain issue reference.
 
 ## Trace behavior
 

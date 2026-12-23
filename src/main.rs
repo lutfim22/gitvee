@@ -1,27 +1,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod graph;
+mod ui;
+
 use gpui::{
-    App, Bounds, Context, IntoElement, Pixels, QuitMode, Render, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, AppContext, Bounds, Pixels, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px,
+    size,
 };
+use ui::HistoryView;
 
 const APP_TITLE: &str = "GitVee";
-
-struct SpikeView;
-
-impl Render for SpikeView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(0x171b22))
-            .text_color(rgb(0xe8edf4))
-            .text_xl()
-            .child(APP_TITLE)
-    }
-}
 
 fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     WindowOptions {
@@ -31,6 +19,7 @@ fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
             ..Default::default()
         }),
         is_resizable: true,
+        window_min_size: Some(size(px(560.0), px(300.0))),
         ..Default::default()
     }
 }
@@ -39,8 +28,8 @@ fn main() {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(640.0), px(400.0)), cx);
-            let opening = cx.open_window(window_options(bounds), |_, cx| cx.new(|_| SpikeView));
+            let bounds = Bounds::centered(None, size(px(900.0), px(620.0)), cx);
+            let opening = cx.open_window(window_options(bounds), |_, cx| cx.new(HistoryView::new));
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {
                     eprintln!("Failed to open the GitVee window: {error:#}");
@@ -59,7 +48,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spike_opens_as_a_resizable_window() {
+    fn window_options_request_a_visible_resizable_window() {
         let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(640.0), px(400.0)));
         let options = window_options(bounds);
 

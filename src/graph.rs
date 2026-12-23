@@ -1,0 +1,295 @@
+use std::{collections::HashMap, ops::Range};
+
+mod fixture;
+
+pub(crate) use fixture::{COMMIT_COUNT, synthetic_commits};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Author {
+    pub(crate) name: &'static str,
+    pub(crate) initials: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Commit {
+    pub(crate) id: usize,
+    pub(crate) parents: Vec<usize>,
+    pub(crate) author: Author,
+    pub(crate) subject: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Segment {
+    Through { lane: usize },
+    Incoming { lane: usize },
+    Parent { from: usize, to: usize },
+    Boundary { from: usize, to: usize },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub(crate) commit: Commit,
+    pub(crate) lane: usize,
+    segments: Range<usize>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LayoutError {
+    DuplicateCommit(usize),
+    DuplicateParent { commit: usize, parent: usize },
+    ParentOutOfOrder { commit: usize, parent: usize },
+}
+
+#[derive(Debug)]
+pub(crate) struct History {
+    rows: Vec<Row>,
+    segments: Vec<Segment>,
+    lane_count: usize,
+}
+
+impl History {
+    /// Accepts a complete synthetic page in child-before-parent order.
+    /// A parent absent from the page ends at a visible boundary.
+    pub(crate) fn layout(commits: Vec<Commit>) -> Result<Self, LayoutError> {
+        let mut positions = HashMap::with_capacity(commits.len());
+        for (row, commit) in commits.iter().enumerate() {
+            if positions.insert(commit.id, row).is_some() {
+                return Err(LayoutError::DuplicateCommit(commit.id));
+            }
+        }
+
+        let mut rows = Vec::with_capacity(commits.len());
+        let mut segments = Vec::with_capacity(commits.len());
+        let mut lanes = Vec::new();
+        let mut lane_count = 0;
+
+        for (row_index, commit) in commits.into_iter().enumerate() {
+            let incoming = find_lane(&lanes, commit.id);
+            let lane = incoming.unwrap_or_else(|| open_lane(&lanes));
+            let start = segments.len();
+
+            for (index, target) in lanes.iter().enumerate() {
+                if target.is_some() {
+                    segments.push(if Some(index) == incoming {
+                        Segment::Incoming { lane: index }
+                    } else {
+                        Segment::Through { lane: index }
+                    });
+                }
+            }
+            if let Some(incoming) = incoming {
+                lanes[incoming] = None;
+            }
+
+            let mut missing = false;
+            for (parent_index, &parent) in commit.parents.iter().enumerate() {
+                if commit.parents[..parent_index].contains(&parent) {
+                    return Err(LayoutError::DuplicateParent {
+                        commit: commit.id,
+                        parent,
+                    });
+                }
+                let Some(&parent_row) = positions.get(&parent) else {
+                    missing = true;
+                    continue;
+                };
+                if parent_row <= row_index {
+                    return Err(LayoutError::ParentOutOfOrder {
+                        commit: commit.id,
+                        parent,
+                    });
+                }
+
+                let to = find_lane(&lanes, parent).unwrap_or_else(|| {
+                    // Keep the first-parent path in the current lane whenever it can continue there.
+                    let target = if parent_index == 0 {
+                        lane
+                    } else {
+                        open_lane(&lanes)
+                    };
+                    if target == lanes.len() {
+                        lanes.push(Some(parent));
+                    } else {
+                        lanes[target] = Some(parent);
+                    }
+                    target
+                });
+                segments.push(Segment::Parent { from: lane, to });
+            }
+
+            if missing {
+                let to = open_lane(&lanes);
+                segments.push(Segment::Boundary { from: lane, to });
+                lane_count = lane_count.max(to + 1);
+            }
+            lane_count = lane_count.max(lanes.len()).max(lane + 1);
+            rows.push(Row {
+                commit,
+                lane,
+                segments: start..segments.len(),
+            });
+        }
+
+        Ok(Self {
+            rows,
+            segments,
+            lane_count,
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn lane_count(&self) -> usize {
+        self.lane_count
+    }
+
+    pub(crate) fn rows_in(&self, range: Range<usize>) -> &[Row] {
+        let start = range.start.min(self.len());
+        let end = range.end.max(start).min(self.len());
+        &self.rows[start..end]
+    }
+
+    pub(crate) fn segments(&self, row: &Row) -> &[Segment] {
+        &self.segments[row.segments.clone()]
+    }
+}
+
+fn find_lane(lanes: &[Option<usize>], commit: usize) -> Option<usize> {
+    lanes.iter().position(|&target| target == Some(commit))
+}
+
+fn open_lane(lanes: &[Option<usize>]) -> usize {
+    lanes
+        .iter()
+        .position(Option::is_none)
+        .unwrap_or(lanes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commit(id: usize, parents: &[usize]) -> Commit {
+        Commit {
+            id,
+            parents: parents.to_vec(),
+            author: Author {
+                name: "Test Author",
+                initials: "TA",
+            },
+            subject: "Test commit",
+        }
+    }
+
+    #[test]
+    fn linear_history_stays_in_one_lane() {
+        let history = History::layout(vec![commit(2, &[1]), commit(1, &[])]).unwrap();
+        let rows = history.rows_in(0..2);
+        assert_eq!(history.lane_count(), 1);
+        assert_eq!(
+            history.segments(&rows[0]),
+            [Segment::Parent { from: 0, to: 0 }]
+        );
+        assert_eq!(history.segments(&rows[1]), [Segment::Incoming { lane: 0 }]);
+    }
+
+    #[test]
+    fn diamond_forks_and_rejoins_the_same_ancestor() {
+        let history = History::layout(vec![
+            commit(4, &[3, 2]),
+            commit(3, &[1]),
+            commit(2, &[1]),
+            commit(1, &[]),
+        ])
+        .unwrap();
+        let rows = history.rows_in(0..4);
+        assert_eq!(
+            rows.iter().map(|row| row.lane).collect::<Vec<_>>(),
+            [0, 0, 1, 0]
+        );
+        assert_eq!(
+            history.segments(&rows[0]),
+            [
+                Segment::Parent { from: 0, to: 0 },
+                Segment::Parent { from: 0, to: 1 }
+            ]
+        );
+        assert_eq!(
+            history.segments(&rows[1]),
+            [
+                Segment::Incoming { lane: 0 },
+                Segment::Through { lane: 1 },
+                Segment::Parent { from: 0, to: 0 }
+            ]
+        );
+        assert_eq!(
+            history.segments(&rows[2]),
+            [
+                Segment::Through { lane: 0 },
+                Segment::Incoming { lane: 1 },
+                Segment::Parent { from: 1, to: 0 }
+            ]
+        );
+        assert_eq!(history.segments(&rows[3]), [Segment::Incoming { lane: 0 }]);
+    }
+
+    #[test]
+    fn missing_parent_ends_inside_its_row_and_releases_the_lane() {
+        let history = History::layout(vec![commit(2, &[1, 99]), commit(1, &[])]).unwrap();
+        let rows = history.rows_in(0..2);
+        assert_eq!(
+            history.segments(&rows[0]),
+            [
+                Segment::Parent { from: 0, to: 0 },
+                Segment::Boundary { from: 0, to: 1 }
+            ]
+        );
+        assert_eq!(history.segments(&rows[1]), [Segment::Incoming { lane: 0 }]);
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_and_non_topological_input() {
+        assert_eq!(
+            History::layout(vec![commit(1, &[]), commit(1, &[])]).unwrap_err(),
+            LayoutError::DuplicateCommit(1)
+        );
+        assert_eq!(
+            History::layout(vec![commit(1, &[]), commit(2, &[1])]).unwrap_err(),
+            LayoutError::ParentOutOfOrder {
+                commit: 2,
+                parent: 1
+            }
+        );
+        assert_eq!(
+            History::layout(vec![commit(2, &[1, 1]), commit(1, &[])]).unwrap_err(),
+            LayoutError::DuplicateParent {
+                commit: 2,
+                parent: 1
+            }
+        );
+    }
+
+    #[test]
+    fn viewport_preserves_a_lane_with_both_endpoints_offscreen() {
+        let history = History::layout(synthetic_commits(COMMIT_COUNT)).unwrap();
+        let visible = history.rows_in(5..12);
+        assert_eq!(visible.len(), 7);
+        assert!(visible.iter().all(|row| {
+            history
+                .segments(row)
+                .contains(&Segment::Through { lane: 1 })
+        }));
+        assert_eq!(
+            history.rows_in(COMMIT_COUNT - 2..COMMIT_COUNT + 10).len(),
+            2
+        );
+        assert!(
+            history
+                .rows_in(COMMIT_COUNT + 1..COMMIT_COUNT + 10)
+                .is_empty()
+        );
+        assert_eq!(history.len(), COMMIT_COUNT);
+    }
+}
