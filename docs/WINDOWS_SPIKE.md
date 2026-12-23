@@ -1,6 +1,6 @@
 # Windows x64 GPUI spike
 
-The Phase 0 spike builds a resizable native GPUI window (issue #3) and renders a synthetic commit graph (issue #6). The graph uses local fixture data and author initials. Repository loading, the diff viewport, and comparative benchmarks are follow-up work.
+The Phase 0 spike builds a resizable native GPUI window (issue #3) and renders a synthetic commit graph (issue #6) and a unified diff viewport. Both use local fixtures. Repository loading and comparative benchmarks are follow-up work.
 
 ## Build from source
 
@@ -23,10 +23,11 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 2. Extract the ZIP. Open `target/x86_64-pc-windows-msvc/release/gitvee.exe` on Windows 11 x64.
 3. Confirm that the GitVee window opens and **Commit history** shows **100,000 commits**. Look at **Merge history layout improvements** near the top. It should use a junction dot. Trace the side path from that dot horizontally and then up through a rounded corner to the author circles above. Scroll until the longer side path rejoins the main lane and confirm it stays visible between rows. Resize the window and confirm text stays inside its column and graph edges stay aligned with the author circles.
 4. Drag the scrollbar thumb to the bottom and check that the last row is visible. Press Home and End with the graph focused, then Page Up and Page Down. Check that the thumb follows wheel and keyboard input and that the clipped branch remains connected during scrolling.
-5. Close the window. Check Task Manager or run `Get-Process gitvee -ErrorAction SilentlyContinue` in PowerShell. A successful exit leaves no GitVee process.
-6. Record the Windows build, GPU, driver, and any startup or rendering errors in the issue linked by the artifact's pull request.
+5. Click **Diff**. Check that the red removal has an **Old** number only, the green addition has a **New** number only, and the next context row has both. Scroll, press End, and confirm that the last source line is 90,000 on both sides. Switch back to **History** and return to **Diff** to check that each view retains its scroll position. Resize the window and confirm the gutters and content stay aligned.
+6. Close the window. Check Task Manager or run `Get-Process gitvee -ErrorAction SilentlyContinue` in PowerShell. A successful exit leaves no GitVee process.
+7. Record the Windows build, GPU, driver, and any startup or rendering errors in the issue linked by the artifact's pull request.
 
-The automated checks cover window options and pure graph layout, including a viewport with an edge whose endpoints are outside the visible rows. An interactive launch, scroll and resize are separate checks. If a release executable fails before showing a window, run a debug build from a terminal with `cargo run --locked --target x86_64-pc-windows-msvc` to collect startup diagnostics.
+The automated checks cover window options, diff line numbering, and pure graph layout, including a viewport with an edge whose endpoints are outside the visible rows. An interactive launch, scroll and resize are separate checks. If a release executable fails before showing a window, run a debug build from a terminal with `cargo run --locked --target x86_64-pc-windows-msvc` to collect startup diagnostics.
 
 ## Graph data and viewport
 
@@ -35,6 +36,12 @@ The fixture repeats a pair of branches in blocks of 48 commits. A short path rej
 The scrollbar and keyboard navigation share the list's scroll offset. Dragging keeps the original grab point on the thumb. Clicking the track pages in that direction. Use Up or Down to move one row and Page Up or Page Down to move approximately one viewport. Home and End jump to the start and end. A compact junction dot identifies commits with multiple parents. Paths that share a first parent keep their separate lanes until the shared parent's row. From that row, the side path runs horizontally and rounds upward toward newer commits. Ordinary commits retain circular author initials.
 
 This spike stores the fixture and computed segments in memory. It accepts child-before-parent data and models missing parents as local boundaries. Loading real Git history, preserving lanes across data pages, and bounding the layout cache remain separate work. A successful smoke test provides functional evidence. Use the [benchmark protocol](WINDOWS_BENCHMARK.md) for resource and responsiveness measurements.
+
+## Diff data and viewport
+
+**Diff** shows a unified view of a synthetic configuration file with 100,000 display rows. Each block contains eight context lines and a removal/addition pair. A pure line model calculates both source line numbers from the requested index. GPUI measures a row and builds elements for the visible range, so the fixture needs no preallocated row collection. The diff and graph use separate scroll handles with the same wheel, scrollbar, and keyboard behavior. The diff viewport uses fixed-height, unwrapped rows.
+
+Use this fixture to measure rendering and input behavior. It excludes Git reads, diff computation, syntax highlighting, and interactive editing. The history model remains loaded when **Diff** is selected, so process memory includes both surfaces.
 
 ## Dependency selection
 

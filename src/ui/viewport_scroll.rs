@@ -1,9 +1,9 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    Bounds, FocusHandle, Hitbox, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, ScrollEvent, UniformListScrollHandle, Window, canvas,
-    fill, point, prelude::*, px, rgb, size,
+    Bounds, Div, FocusHandle, Hitbox, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Role, ScrollEvent, Stateful, UniformListScrollHandle,
+    Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
 pub(super) const RAIL_WIDTH: f32 = 18.0;
@@ -11,13 +11,13 @@ const THUMB_PADDING: f32 = 4.0;
 const MIN_THUMB: f64 = 28.0;
 
 #[derive(Clone)]
-pub(super) struct HistoryScroll {
+pub(super) struct ViewportScroll {
     pub(super) list: UniformListScrollHandle,
     pub(super) focus: FocusHandle,
     grab: Rc<Cell<Option<f64>>>,
 }
 
-impl HistoryScroll {
+impl ViewportScroll {
     pub(super) fn new(focus: FocusHandle) -> Self {
         Self {
             list: UniformListScrollHandle::new(),
@@ -26,7 +26,41 @@ impl HistoryScroll {
         }
     }
 
-    pub(super) fn handle_key(&self, key: &str, row_height: f32, window: &mut Window) -> bool {
+    pub(super) fn viewport(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        row_height: f32,
+    ) -> Stateful<Div> {
+        let focus = self.focus.clone();
+        let scroll = self.clone();
+        div()
+            .id(id)
+            .role(Role::Group)
+            .aria_label(label)
+            .track_focus(&focus)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                focus.focus(window, cx)
+            })
+            .on_key_down(move |event, window, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && scroll.handle_key(event.keystroke.key.as_str(), row_height, window)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            })
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(0x11161d))
+            .focus_visible(|style| style.border_color(rgb(0x79b8ff)))
+    }
+
+    fn handle_key(&self, key: &str, row_height: f32, window: &mut Window) -> bool {
         let state = self.list.0.borrow();
         let handle = &state.base_handle;
         let viewport = handle.bounds().size.height.to_f64();

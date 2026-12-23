@@ -1,13 +1,16 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Div, IntoElement, MouseButton, PathBuilder, Render, Rgba, Role, Window,
-    canvas, div, point, prelude::*, px, rgb, uniform_list,
+    AnyElement, Context, Div, IntoElement, PathBuilder, Render, Rgba, Window, canvas, div, point,
+    prelude::*, px, rgb, uniform_list,
 };
 
 use crate::graph::{COMMIT_COUNT, History, LayoutError, Row, Segment, synthetic_commits};
 
-use super::history_scroll::{HistoryScroll, RAIL_WIDTH};
+use super::{
+    group_digits,
+    viewport_scroll::{RAIL_WIDTH, ViewportScroll},
+};
 
 const BACKGROUND: u32 = 0x11161d;
 const PANEL: u32 = 0x18202a;
@@ -24,7 +27,7 @@ const AUTHOR_WIDTH: f32 = 156.0;
 
 pub(crate) struct HistoryView {
     history: Option<Result<Rc<History>, LayoutError>>,
-    scroll: HistoryScroll,
+    scroll: ViewportScroll,
 }
 
 impl HistoryView {
@@ -45,8 +48,14 @@ impl HistoryView {
         focus.focus(window, cx);
         Self {
             history: None,
-            scroll: HistoryScroll::new(focus),
+            scroll: ViewportScroll::new(focus),
         }
+    }
+}
+
+impl gpui::Focusable for HistoryView {
+    fn focus_handle(&self, _: &gpui::App) -> gpui::FocusHandle {
+        self.scroll.focus.clone()
     }
 }
 
@@ -102,34 +111,10 @@ impl Render for HistoryView {
     }
 }
 
-fn render_history(history: Rc<History>, scroll: &HistoryScroll) -> AnyElement {
+fn render_history(history: Rc<History>, scroll: &ViewportScroll) -> AnyElement {
     let graph_width = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count() as f32);
-    let focus = scroll.focus.clone();
-    let keyboard = scroll.clone();
-    div()
-        .id("history-viewport")
-        .role(Role::Group)
-        .aria_label("Commit history")
-        .track_focus(&focus)
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            focus.focus(window, cx)
-        })
-        .on_key_down(move |event, window, cx| {
-            if !event.keystroke.modifiers.modified()
-                && keyboard.handle_key(event.keystroke.key.as_str(), ROW_HEIGHT, window)
-            {
-                window.prevent_default();
-                cx.stop_propagation();
-            }
-        })
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .overflow_hidden()
-        .border_1()
-        .border_color(rgb(BACKGROUND))
-        .focus_visible(|style| style.border_color(rgb(LANE_COLORS[0])))
+    scroll
+        .viewport("history-viewport", "Commit history", ROW_HEIGHT)
         .child(
             div()
                 .flex()
@@ -324,16 +309,4 @@ fn lane_center(lane: usize) -> f32 {
 
 fn lane_color(lane: usize) -> Rgba {
     rgb(LANE_COLORS[lane % LANE_COLORS.len()])
-}
-
-fn group_digits(count: usize) -> String {
-    let digits = count.to_string();
-    let mut label = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index != 0 && (digits.len() - index).is_multiple_of(3) {
-            label.push(',');
-        }
-        label.push(digit);
-    }
-    label
 }
