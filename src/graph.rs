@@ -23,7 +23,14 @@ pub(crate) enum Segment {
     Through { lane: usize },
     Incoming { lane: usize },
     Parent { from: usize, to: usize },
+    Join { junction: usize, branch: usize },
     Boundary { from: usize, to: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingLane {
+    commit: usize,
+    primary: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -68,17 +75,21 @@ impl History {
             let lane = incoming.unwrap_or_else(|| open_lane(&lanes));
             let start = segments.len();
 
-            for (index, target) in lanes.iter().enumerate() {
-                if target.is_some() {
-                    segments.push(if Some(index) == incoming {
+            for (index, target) in lanes.iter_mut().enumerate() {
+                let Some(pending) = *target else { continue };
+                if pending.commit == commit.id {
+                    segments.push(if pending.primary {
                         Segment::Incoming { lane: index }
                     } else {
-                        Segment::Through { lane: index }
+                        Segment::Join {
+                            junction: lane,
+                            branch: index,
+                        }
                     });
+                    *target = None;
+                } else {
+                    segments.push(Segment::Through { lane: index });
                 }
-            }
-            if let Some(incoming) = incoming {
-                lanes[incoming] = None;
             }
 
             let mut missing = false;
@@ -100,20 +111,18 @@ impl History {
                     });
                 }
 
-                let to = find_lane(&lanes, parent).unwrap_or_else(|| {
-                    // Keep the first-parent path in the current lane whenever it can continue there.
-                    let target = if parent_index == 0 {
-                        lane
-                    } else {
-                        open_lane(&lanes)
-                    };
-                    if target == lanes.len() {
-                        lanes.push(Some(parent));
-                    } else {
-                        lanes[target] = Some(parent);
-                    }
-                    target
-                });
+                let existing = find_lane(&lanes, parent);
+                let to = if parent_index == 0 {
+                    // Keep this line distinct until the shared ancestor. Its row draws the join.
+                    reserve_lane(&mut lanes, lane, parent, existing.is_none());
+                    lane
+                } else {
+                    existing.unwrap_or_else(|| {
+                        let target = open_lane(&lanes);
+                        reserve_lane(&mut lanes, target, parent, true);
+                        target
+                    })
+                };
                 segments.push(Segment::Parent { from: lane, to });
             }
 
@@ -156,11 +165,27 @@ impl History {
     }
 }
 
-fn find_lane(lanes: &[Option<usize>], commit: usize) -> Option<usize> {
-    lanes.iter().position(|&target| target == Some(commit))
+fn find_lane(lanes: &[Option<PendingLane>], commit: usize) -> Option<usize> {
+    lanes.iter().position(|&target| {
+        target
+            == Some(PendingLane {
+                commit,
+                primary: true,
+            })
+    })
 }
 
-fn open_lane(lanes: &[Option<usize>]) -> usize {
+fn reserve_lane(lanes: &mut Vec<Option<PendingLane>>, lane: usize, commit: usize, primary: bool) {
+    let pending = Some(PendingLane { commit, primary });
+    if lane == lanes.len() {
+        lanes.push(pending);
+    } else {
+        debug_assert!(lanes[lane].is_none());
+        lanes[lane] = pending;
+    }
+}
+
+fn open_lane(lanes: &[Option<PendingLane>]) -> usize {
     lanes
         .iter()
         .position(Option::is_none)
@@ -229,10 +254,83 @@ mod tests {
             [
                 Segment::Through { lane: 0 },
                 Segment::Incoming { lane: 1 },
-                Segment::Parent { from: 1, to: 0 }
+                Segment::Parent { from: 1, to: 1 }
             ]
         );
-        assert_eq!(history.segments(&rows[3]), [Segment::Incoming { lane: 0 }]);
+        assert_eq!(
+            history.segments(&rows[3]),
+            [
+                Segment::Incoming { lane: 0 },
+                Segment::Join {
+                    junction: 0,
+                    branch: 1
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn join_waits_for_a_shared_merge_and_keeps_the_through_lanes_visible() {
+        let history = History::layout(vec![
+            commit(9, &[8, 7, 6]),
+            commit(8, &[4]),
+            commit(7, &[4]),
+            commit(6, &[4]),
+            commit(5, &[]),
+            commit(4, &[3, 2]),
+            commit(3, &[1]),
+            commit(2, &[1]),
+            commit(1, &[]),
+        ])
+        .unwrap();
+        let visible = history.rows_in(4..6);
+        assert_eq!(
+            history.segments(&visible[0]),
+            [
+                Segment::Through { lane: 0 },
+                Segment::Through { lane: 1 },
+                Segment::Through { lane: 2 }
+            ]
+        );
+        assert_eq!(
+            history.segments(&visible[1]),
+            [
+                Segment::Incoming { lane: 0 },
+                Segment::Join {
+                    junction: 0,
+                    branch: 1
+                },
+                Segment::Join {
+                    junction: 0,
+                    branch: 2
+                },
+                Segment::Parent { from: 0, to: 0 },
+                Segment::Parent { from: 0, to: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_join_in_a_lower_numbered_lane_does_not_move_the_ancestor() {
+        let history = History::layout(vec![
+            commit(6, &[5, 3]),
+            commit(5, &[]),
+            commit(4, &[3]),
+            commit(3, &[]),
+        ])
+        .unwrap();
+        let row = &history.rows_in(3..4)[0];
+        assert_eq!(row.lane, 1);
+        assert_eq!(
+            history.segments(row),
+            [
+                Segment::Join {
+                    junction: 1,
+                    branch: 0
+                },
+                Segment::Incoming { lane: 1 }
+            ]
+        );
     }
 
     #[test]

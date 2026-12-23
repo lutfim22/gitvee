@@ -4,6 +4,7 @@ pub(crate) const COMMIT_COUNT: usize = 100_000;
 
 const BLOCK_SIZE: usize = 48;
 const SIDE_BRANCH_ROW: usize = 40;
+const SHARED_MERGE_ROW: usize = 4;
 
 const AUTHORS: [Author; 5] = [
     Author {
@@ -45,10 +46,17 @@ pub(crate) fn synthetic_commits(count: usize) -> Vec<Commit> {
             let id = count - row;
             let block_row = row % BLOCK_SIZE;
             let complete_block = count - (row - block_row) >= BLOCK_SIZE;
-            let (parents, subject) = if complete_block && block_row == 0 {
+            let (parents, subject) = if complete_block && block_row < SHARED_MERGE_ROW {
+                // The opening diamond rejoins at a commit that is itself a merge.
+                match block_row {
+                    0 => (vec![id - 1, id - 2], "Merge history navigation"),
+                    1 => (vec![id - 3], "Document the Windows smoke test"),
+                    _ => (vec![id - 1], SUBJECTS[row % SUBJECTS.len()]),
+                }
+            } else if complete_block && block_row == SHARED_MERGE_ROW {
                 (
-                    vec![id - 1, id - SIDE_BRANCH_ROW],
-                    "Merge history navigation",
+                    vec![id - 1, id - (SIDE_BRANCH_ROW - SHARED_MERGE_ROW)],
+                    "Merge history layout improvements",
                 )
             } else if complete_block && block_row == SIDE_BRANCH_ROW - 1 {
                 // The main line skips the side commit. Both lines reach the next common ancestor.
@@ -77,7 +85,9 @@ mod tests {
         let commits = synthetic_commits(50);
         assert_eq!(commits, synthetic_commits(50));
         assert_eq!(commits.len(), 50);
-        assert_eq!(commits[0].parents, [49, 10]);
+        assert_eq!(commits[0].parents, [49, 48]);
+        assert_eq!(commits[1].parents, [46]);
+        assert_eq!(commits[4].parents, [45, 10]);
         assert_eq!(commits[39].parents, [9]);
         assert_eq!(commits[40].parents, [9]);
         assert_eq!(commits[49].parents, [0]);

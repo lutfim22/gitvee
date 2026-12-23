@@ -288,6 +288,7 @@ fn paint_segment(window: &mut Window, bounds: gpui::Bounds<gpui::Pixels>, segmen
         Segment::Through { lane } => (lane, lane, 0.0, 1.0, false),
         Segment::Incoming { lane } => (lane, lane, 0.0, 0.5, false),
         Segment::Parent { from, to } => (from, to, 0.5, 1.0, false),
+        Segment::Join { junction, branch } => (junction, branch, 0.5, 0.0, false),
         Segment::Boundary { from, to } => (from, to, 0.5, 0.9, true),
     };
     let origin = bounds.origin + point(px(lane_center(from)), bounds.size.height * start);
@@ -298,14 +299,16 @@ fn paint_segment(window: &mut Window, bounds: gpui::Bounds<gpui::Pixels>, segmen
     }
     path.move_to(origin);
     if from != to {
-        // Run sideways at the junction, then turn into the next row's vertical lane.
+        // The bend is anchored at the junction. A pending incoming branch turns up.
+        let vertical = target.y - origin.y;
         let radius = px(BRANCH_CORNER_RADIUS)
             .min(px(LANE_WIDTH * from.abs_diff(to) as f32))
-            .min(target.y - origin.y);
+            .min(if end < start { -vertical } else { vertical });
         let horizontal = if to > from { radius } else { -radius };
+        let vertical = if end < start { -radius } else { radius };
         path.line_to(point(target.x - horizontal, origin.y));
         path.curve_to(
-            point(target.x, origin.y + radius),
+            point(target.x, origin.y + vertical),
             point(target.x, origin.y),
         );
     }
