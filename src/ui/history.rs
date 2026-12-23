@@ -1,11 +1,13 @@
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use gpui::{
-    AnyElement, Context, Div, IntoElement, PathBuilder, Render, Rgba, Window, canvas, div, point,
-    prelude::*, px, rgb, uniform_list,
+    AnyElement, Context, Div, IntoElement, PathBuilder, Render, Rgba, SharedString, Window, canvas,
+    div, point, prelude::*, px, rgb, uniform_list,
 };
 
-use crate::graph::{COMMIT_COUNT, History, LayoutError, Row, Segment, synthetic_commits};
+use crate::graph::{COMMIT_COUNT, History, Row, Segment, synthetic_commits};
+
+use crate::{application::LocalHistory, git::HistoryError};
 
 use super::{
     group_digits,
@@ -22,11 +24,13 @@ const ROW_HEIGHT: f32 = 40.0;
 const LANE_WIDTH: f32 = 38.0;
 const GRAPH_PADDING: f32 = 14.0;
 const BRANCH_CORNER_RADIUS: f32 = 8.0;
-const ID_WIDTH: f32 = 86.0;
+const ID_WIDTH: f32 = 106.0;
 const AUTHOR_WIDTH: f32 = 156.0;
 
 pub(crate) struct HistoryView {
-    history: Option<Result<Rc<History>, LayoutError>>,
+    history: Option<Result<Rc<History>, HistoryError>>,
+    local: bool,
+    truncated: bool,
     scroll: ViewportScroll,
 }
 
@@ -39,8 +43,14 @@ impl HistoryView {
             let result = layout.await;
             // Closing the window drops the view, even if the fixture has not finished.
             let _ = view.update(cx, |view, cx| {
-                view.history = Some(result.map(Rc::new));
-                cx.notify();
+                if !view.local {
+                    view.history = Some(
+                        result
+                            .map(Rc::new)
+                            .map_err(|_| HistoryError::InvalidMetadata),
+                    );
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -48,8 +58,21 @@ impl HistoryView {
         focus.focus(window, cx);
         Self {
             history: None,
+            local: false,
+            truncated: false,
             scroll: ViewportScroll::new(focus),
         }
+    }
+    pub(super) fn show_local(
+        &mut self,
+        result: Result<LocalHistory, HistoryError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.local = true;
+        self.truncated = result.as_ref().is_ok_and(|history| history.truncated);
+        self.history = Some(result.map(|history| Rc::new(history.graph)));
+        self.scroll = ViewportScroll::new(self.scroll.focus.clone());
+        cx.notify();
     }
 }
 
@@ -62,19 +85,34 @@ impl gpui::Focusable for HistoryView {
 impl Render for HistoryView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let subtitle = match &self.history {
+            Some(Ok(history)) if self.local => {
+                let scope = if self.truncated {
+                    "HEAD · First"
+                } else {
+                    "HEAD ·"
+                };
+                format!("{scope} {} commits", group_digits(history.len()))
+            }
             Some(Ok(history)) => format!(
                 "Synthetic history  ·  {} commits",
                 group_digits(history.len())
             ),
-            Some(Err(_)) => "Synthetic history unavailable".into(),
+            Some(Err(_)) => "History unavailable".into(),
             None => "Building synthetic history…".into(),
         };
 
         let content = match &self.history {
+            Some(Ok(history)) if history.len() == 0 => div()
+                .p_6()
+                .child("This checkout has no commits yet.")
+                .into_any_element(),
             Some(Ok(history)) => render_history(Rc::clone(history), &self.scroll),
             Some(Err(error)) => div()
                 .p_6()
-                .child(format!("Could not lay out the fixture: {error:?}"))
+                .child(match error {
+                    HistoryError::OutputLimit => "Git history exceeds the preview size limit.",
+                    _ => "Could not read commit history. Reopen the repository to try again.",
+                })
                 .into_any_element(),
             None => div().into_any_element(),
         };
@@ -115,51 +153,59 @@ fn render_history(history: Rc<History>, scroll: &ViewportScroll) -> AnyElement {
     let graph_width = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count() as f32);
     scroll
         .viewport("history-viewport", "Commit history", ROW_HEIGHT)
+        .overflow_x_scroll()
         .child(
             div()
                 .flex()
-                .items_center()
-                .h_8()
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(rgb(DIVIDER))
-                .text_xs()
-                .text_color(rgb(SECONDARY))
-                .child(div().w(graph_width).pl_4().child("Graph"))
-                .child(div().w(px(ID_WIDTH)).child("Commit"))
-                .child(div().flex_1().child("Subject"))
-                .child(div().w(px(AUTHOR_WIDTH + RAIL_WIDTH)).child("Author")),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
+                .flex_col()
+                .size_full()
+                .min_w(graph_width + px(ID_WIDTH + AUTHOR_WIDTH + RAIL_WIDTH + 120.0))
                 .child(
-                    uniform_list("commit-history", history.len(), move |range, _, _| {
-                        // GPUI requests its measured row or the visible range and clips the paint bounds.
-                        let start = range.start;
-                        history
-                            .rows_in(range)
-                            .iter()
-                            .enumerate()
-                            .map(|(offset, row)| {
-                                render_row(
-                                    row,
-                                    history.segments(row).to_vec(),
-                                    graph_width,
-                                    start + offset,
-                                )
-                            })
-                            .collect()
-                    })
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .track_scroll(&scroll.list),
+                    div()
+                        .flex()
+                        .items_center()
+                        .h_8()
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(rgb(DIVIDER))
+                        .text_xs()
+                        .text_color(rgb(SECONDARY))
+                        .child(div().w(graph_width).pl_4().child("Graph"))
+                        .child(div().w(px(ID_WIDTH)).child("Commit"))
+                        .child(div().flex_1().child("Subject"))
+                        .child(div().w(px(AUTHOR_WIDTH + RAIL_WIDTH)).child("Author")),
                 )
-                .child(scroll.rail(ROW_HEIGHT)),
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            uniform_list("commit-history", history.len(), move |range, _, _| {
+                                // GPUI requests its measured row or the visible range and clips the paint bounds.
+                                let start = range.start;
+                                history
+                                    .rows_in(range)
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(offset, row)| {
+                                        render_row(
+                                            row,
+                                            history.segments(row).to_vec(),
+                                            graph_width,
+                                            start + offset,
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .track_scroll(&scroll.list),
+                        )
+                        .child(scroll.rail(ROW_HEIGHT)),
+                ),
         )
         .into_any_element()
 }
@@ -199,7 +245,11 @@ fn render_row(row: &Row, segments: Vec<Segment>, graph_width: gpui::Pixels, inde
                     )
                     .size_full(),
                 )
-                .child(commit_node(row.lane, is_merge, commit.author.initials)),
+                .child(commit_node(
+                    row.lane,
+                    is_merge,
+                    display_text(commit.author.initials.clone()),
+                )),
         )
         .child(
             div()
@@ -208,7 +258,12 @@ fn render_row(row: &Row, segments: Vec<Segment>, graph_width: gpui::Pixels, inde
                 .font_family("Consolas")
                 .text_xs()
                 .text_color(rgb(SECONDARY))
-                .child(format!("{:06x}", commit.id)),
+                .child(
+                    commit
+                        .short_id
+                        .clone()
+                        .unwrap_or_else(|| format!("{:06x}", commit.id)),
+                ),
         )
         .child(
             div()
@@ -222,7 +277,12 @@ fn render_row(row: &Row, segments: Vec<Segment>, graph_width: gpui::Pixels, inde
                 .when(at_boundary, |subject| {
                     subject.child(history_badge("Boundary"))
                 })
-                .child(div().min_w_0().truncate().child(commit.subject)),
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(display_text(commit.subject.clone())),
+                ),
         )
         .child(
             div()
@@ -230,8 +290,15 @@ fn render_row(row: &Row, segments: Vec<Segment>, graph_width: gpui::Pixels, inde
                 .flex_shrink_0()
                 .truncate()
                 .text_color(rgb(SECONDARY))
-                .child(commit.author.name),
+                .child(display_text(commit.author.name.clone())),
         )
+}
+
+fn display_text(text: Cow<'static, str>) -> SharedString {
+    match text {
+        Cow::Borrowed(text) => text.into(),
+        Cow::Owned(text) => text.into(),
+    }
 }
 
 fn history_badge(label: &'static str) -> Div {
@@ -245,7 +312,7 @@ fn history_badge(label: &'static str) -> Div {
         .child(label)
 }
 
-fn commit_node(lane: usize, is_merge: bool, initials: &'static str) -> Div {
+fn commit_node(lane: usize, is_merge: bool, initials: SharedString) -> Div {
     let accent = lane_color(lane);
     let diameter = if is_merge { 14.0 } else { 26.0 };
     div()

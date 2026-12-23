@@ -24,9 +24,10 @@ pub(crate) struct WorkspaceView {
 
 impl WorkspaceView {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let history = cx.new(|cx| HistoryView::new(window, cx));
         Self {
-            repository: cx.new(|_| RepositoryBar::default()),
-            history: cx.new(|cx| HistoryView::new(window, cx)),
+            repository: cx.new(|_| RepositoryBar::new(history.clone())),
+            history,
             diff: cx.new(DiffView::new),
             surface: Surface::History,
         }
