@@ -37,7 +37,7 @@ GitKraken is a *functional workflow and UX reference*, not a visual-copy target.
 | AI | No AI features in the delivered product. Codex is a development tool only. |
 | Telemetry | No telemetry by default; no account or subscription required |
 | Networking | Local Git functions work offline; networking only for explicitly requested remote operations or optional user-enabled integrations |
-| Development language | English in source code, comments, tests, commits, issues, PRs and project documentation; communicate with the owner in Indonesian unless requested otherwise |
+| Development language | All owner-facing conversation in Indonesian; all technical work products in English (code, comments, tests, documentation, issues, commits, PRs, release notes and reports) |
 | Delivery | GitHub Actions, Windows release builds, GitHub Releases |
 | Repo workflow | Small scoped branch/PRs; user reviews before merging; never push implementation directly to main |
 
@@ -214,7 +214,9 @@ MVP means an incrementally usable read-only explorer and core daily operations. 
 
 The owner works from a phone; keep updates concise, reviewable and step-by-step. Do not ask the owner to manually type long code or perform unnecessary PC setup. If manual Windows testing is needed, supply a specific artifact and small test checklist.
 
-- Before each task: inspect current repository and relevant existing docs/issues; propose small scope, assumptions, acceptance criteria and chosen model/reasoning effort where available. Do not invent repo state, test results, benchmark values or capabilities.
+- **Language rule:** Use Indonesian for all conversation with the owner, including explanations, questions, recommendations, progress updates and handoffs. Use English for all work products, including source code, identifiers, comments, tests, project documentation, GitHub issues, PRs, commit messages, changelogs, release notes, and technical reports. Apply this consistently across future tasks and include it in root AGENTS.md.
+- **Model and reasoning-effort checkpoint (mandatory):** Before beginning each new actionable step that requires Codex to perform work (including investigation, implementation, documentation, testing, or GitHub changes), recommend the most suitable available model and reasoning effort, with a short Indonesian explanation of why it fits the task and its complexity. Present the next action, intended scope, recommended model, recommended effort, and expected output/acceptance criteria. Ask the owner to confirm the step and select or apply the recommended configuration before executing. If the model or effort options are not known, ask the owner which options are visible rather than inventing them; offer a supported alternative when necessary. Do not claim to have switched models or reasoning effort unless verified. Repeat this checkpoint before moving to the next distinct work step or a materially changed scope, but not before every individual command within an already approved step.
+- Before executing an approved task: inspect current repository and relevant existing docs/issues; confirm scope and assumptions. Do not invent repo state, test results, benchmark values or capabilities.
 - During work: use a dedicated branch. Keep changes scoped and avoid unrelated cleanup. Follow any existing repository instructions.
 - After work: run applicable cargo fmt --check, clippy, tests, build and any task-specific checks. Distinguish passed, failed and not run; do not claim a GUI test was performed if only a build succeeded. Keep Windows runtime/manual verification explicit.
 - Create a PR with English title/body, linked issue (e.g. Closes #N when appropriate), summary, screenshots/artifacts for UI changes when legitimately available, test evidence, risks/limitations, and instructions for user review. Do not fabricate co-authorship; use an accurate Co-authored-by trailer when the workflow requires one and actual identity is known.
@@ -237,6 +239,6 @@ Verified via GitHub as of the handoff: public repository lutfim22/gitvee, defaul
 4. Present proposed work in order, with a small first implementation issue and clear acceptance criteria. Ask the owner to approve any unresolved decisions. Keep this phase planning-only until the owner approves the next implementation task.
 5. Use one docs-only PR for this step if further files are required. Do not merge automatically.
 
-Owner-facing language: Indonesian, concise, step-by-step. Technical artifacts: English.
+Owner-facing language: Indonesian, concise, step-by-step. All technical work products: English. Before each new actionable work step, use the mandatory model/effort recommendation checkpoint above and wait for owner confirmation. Carry these rules into root AGENTS.md.
 
 The canonical record of product requirements is repository documentation, not an assumption that a new Codex chat automatically inherits prior conversations.
