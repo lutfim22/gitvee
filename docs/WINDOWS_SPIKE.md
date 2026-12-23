@@ -37,6 +37,13 @@ The scrollbar and keyboard navigation share the list's scroll offset. Dragging k
 
 This spike stores the fixture and computed segments in memory. It accepts child-before-parent data and models missing parents as local boundaries. Loading real Git history, preserving lanes across data pages, and bounding the layout cache remain separate work. A successful smoke test provides functional evidence. Use the [benchmark protocol](WINDOWS_BENCHMARK.md) for resource and responsiveness measurements.
 
+## Test opening a local repository
+
+1. Install Git for Windows and confirm that `git --version` works in PowerShell. If you just changed PATH, start GitVee again from a session with the updated PATH.
+2. In GitVee, click **Open Repository**. Select a disposable repository or a folder inside it. The toolbar should show the repository root and current branch. An empty repository shows **No commits yet**. A detached checkout shows **Detached HEAD** and a short commit ID.
+3. Open the picker again and cancel. The current repository should stay visible. Select a folder outside any repository and confirm that GitVee reports an error while preserving the prior selection.
+4. Resize and close the window. Check that the process exits. The **History** and **Diff** tabs continue to show the synthetic fixtures.
+
 ## Diff data and viewport
 
 **Diff** shows a unified view of a synthetic configuration file with 100,000 display rows. Each block contains eight context lines and a removal/addition pair. A pure line model calculates both source line numbers from the requested index. GPUI measures a row and builds elements for the visible range, so the fixture needs no preallocated row collection. The diff and graph use separate scroll handles with the same wheel, scrollbar, and keyboard behavior. The diff viewport uses fixed-height, unwrapped rows.

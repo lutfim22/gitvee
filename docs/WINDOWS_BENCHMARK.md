@@ -54,6 +54,10 @@ History and diff scrolling were reported smooth across all five trials. The proc
 
 CPU values represent one reported reading per trial. Memory units are preserved as reported. The exact memory counter, timing tool, Windows build, hardware, driver, refresh rate, and power mode were not reported. Scroll observations are qualitative. Frame times, peak resource use, and a matching Fork run were not measured.
 
+## Phase 0 framework decision
+
+The owner approved continuing with native Rust and GPUI for the Phase 1 repository explorer after reviewing the Windows prototype and the synthetic baseline. Windows CI produced a runnable artifact, and the owner confirmed responsive graph and diff scrolling and clean process exit. The performance goals remain in effect. Measure frame times and compare equivalent local-repository scenarios against Fork once both clients can run them.
+
 ## Environment and fixtures
 
 Use the procedure below for the comparative benchmark once both clients can open the same local fixture. Match repository state, history range, diff, avatar settings, and visible viewport. Record the Fork and Git versions. Keep the synthetic baseline separate from those results.
