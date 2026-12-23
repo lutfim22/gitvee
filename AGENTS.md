@@ -14,6 +14,7 @@
 - `@lutfim22` owns review for all paths. All PRs require explicit owner approval except genuinely owner-authored PRs created without delegation. An agent PR opened as `@lutfim22` still requires explicit human review. GitHub prevents authors from formally approving their own PRs, so the owner must review and personally authorize or perform the merge.
 - Only the owner may invoke any owner bypass. If configured, use pull-request-only mode for legitimate self-authored PRs and explicitly reviewed same-identity agent PRs. GitHub applies bypass to actors. Keep required CI checks independent of any review bypass where possible and verify enforcement separately from policy.
 - Use an English PR title and body. Include scope, the linked issue when applicable, checks and evidence, risks or limitations, and clear review instructions. Include screenshots or build artifacts for UI changes when available. Let GitHub delete merged head branches and preserve protected and unmerged branches.
+- Use one closing PR per issue. When a PR meets the issue's acceptance criteria, put `Closes #N` in the PR body and verify GitHub lists the issue as a closing reference. Use a plain reference such as `Refs #N` for partial contributions.
 - Get owner approval before modifying repository permissions or settings. Leave merging to the owner unless they explicitly instruct otherwise. Never invoke an owner-only bypass on the owner's behalf.
 
 ## AI commit attribution

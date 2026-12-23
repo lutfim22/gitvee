@@ -1,0 +1,86 @@
+use super::{Author, Commit};
+
+pub(crate) const COMMIT_COUNT: usize = 100_000;
+
+const BLOCK_SIZE: usize = 48;
+const SIDE_BRANCH_ROW: usize = 40;
+
+const AUTHORS: [Author; 5] = [
+    Author {
+        name: "Maya Ellis",
+        initials: "ME",
+    },
+    Author {
+        name: "Noah Chen",
+        initials: "NC",
+    },
+    Author {
+        name: "Rani Shah",
+        initials: "RS",
+    },
+    Author {
+        name: "Leo Martins",
+        initials: "LM",
+    },
+    Author {
+        name: "Avery Jones",
+        initials: "AJ",
+    },
+];
+
+const SUBJECTS: [&str; 8] = [
+    "Add keyboard navigation for history",
+    "Document the Windows smoke test",
+    "Keep selection when refreshing history",
+    "Simplify repository status parsing",
+    "Record missing parents in the fixture",
+    "Reduce allocations during layout",
+    "Cover branch joins in graph tests",
+    "Keep author initials readable at small sizes",
+];
+
+pub(crate) fn synthetic_commits(count: usize) -> Vec<Commit> {
+    (0..count)
+        .map(|row| {
+            let id = count - row;
+            let block_row = row % BLOCK_SIZE;
+            let complete_block = count - (row - block_row) >= BLOCK_SIZE;
+            let (parents, subject) = if complete_block && block_row == 0 {
+                (
+                    vec![id - 1, id - SIDE_BRANCH_ROW],
+                    "Merge history navigation",
+                )
+            } else if complete_block && block_row == SIDE_BRANCH_ROW - 1 {
+                // The main line skips the side commit. Both lines reach the next common ancestor.
+                (vec![id - 2], "Refine history panel spacing")
+            } else if complete_block && block_row == SIDE_BRANCH_ROW {
+                (vec![id - 1], "Add jump-to-commit navigation")
+            } else {
+                (vec![id - 1], SUBJECTS[row % SUBJECTS.len()])
+            };
+            Commit {
+                id,
+                parents,
+                author: AUTHORS[row % AUTHORS.len()],
+                subject,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_is_deterministic_and_handles_partial_blocks() {
+        let commits = synthetic_commits(50);
+        assert_eq!(commits, synthetic_commits(50));
+        assert_eq!(commits.len(), 50);
+        assert_eq!(commits[0].parents, [49, 10]);
+        assert_eq!(commits[39].parents, [9]);
+        assert_eq!(commits[40].parents, [9]);
+        assert_eq!(commits[49].parents, [0]);
+        assert!(synthetic_commits(0).is_empty());
+    }
+}
