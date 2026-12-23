@@ -2,7 +2,43 @@
 
 Use this protocol to decide whether native Rust with GPUI meets the Phase 0 objectives in the [project handoff](PROJECT_HANDOFF.md). Agree on the hardware, fixture sizes, scenarios, and numeric acceptance margins with the owner before collecting comparative results.
 
+## First pass on the Phase 0 artifact
+
+This pass establishes a GitVee-only baseline for the built-in **History** and **Diff** views. Use the [Windows x64 artifact from PR #10](https://github.com/lutfim22/gitvee/actions/runs/51296805073#artifacts) (commit `401302b`, source tree identical to merged commit `c1ef979`). Both views use 100,000 synthetic rows. No repository setup is required.
+
+1. Extract the ZIP and launch `gitvee.exe` once to confirm it opens. Count this as a practice launch. Use the same window size and display for the timed runs. Close other Git clients and pause unrelated heavy work.
+2. Open Task Manager before starting the recorded runs. In **Details**, locate `gitvee.exe` after launch and enable **CPU** and **Memory (active private working set)** in **Select columns**. Keep Task Manager visible beside GitVee if possible. Record the exact memory column if your Windows version uses a different label.
+3. Repeat the next three steps five times. Before each run, confirm the previous `gitvee.exe` process has exited. Use the same stopwatch or recording method throughout.
+   1. Time from launching the executable until the **History** rows appear and respond to scroll. Record the time in seconds. These are repeat launches on the same Windows session.
+   2. Return to the top of **History** and leave it untouched for 30 seconds. Record private working set and three CPU readings five seconds apart. A displayed `0%` is a rounded Task Manager reading. If there are helper processes, record their readings separately.
+   3. Scroll **History** for 10 seconds with the mouse wheel, then switch to **Diff**, press Home and scroll it for 10 seconds the same way. Record any stalls or blank rows for each view. Press End in **Diff** to check that the last source line is `90000` on both sides. Close GitVee and confirm it disappears from **Details**.
+
+Report startup and idle memory as medians of the five runs and keep the raw CPU readings. The scroll notes are an interactive check. Record frame times separately if formal 60 Hz verification is needed. Startup includes synthetic graph preparation. Idle memory covers the whole process, including the loaded history when the diff is open.
+
+### Copyable results
+
+```text
+Date:
+GitVee commit / CI run:
+Windows build / CPU / RAM:
+GPU / driver / display refresh rate:
+Power mode / window size:
+Timer method / Task Manager memory column and unit:
+
+Trial | Launch (s) | Idle memory | Idle CPU % (3 reads) | History scroll | Diff scroll | Process exited?
+1     |            |             |                      |                |             |
+2     |            |             |                      |                |             |
+3     |            |             |                      |                |             |
+4     |            |             |                      |                |             |
+5     |            |             |                      |                |             |
+
+Median launch / median idle memory:
+Notes (stalls, anomalies, helper processes):
+```
+
 ## Environment and fixtures
+
+Use the procedure below for the comparative benchmark once both clients can open the same local fixture. Match repository state, history range, diff, avatar settings, and visible viewport. Record the Fork and Git versions. Keep the synthetic baseline separate from those results.
 
 - Use one interactive Windows 11 x64 machine for both clients. Record the OS build, CPU, RAM, GPU and driver, display resolution and refresh rate, power mode, application and Git versions, and build configuration. Use release builds and record the GitVee commit and lockfile.
 - Use deterministic synthetic small, medium, and large repositories, with a large fixture of at least 100,000 commits. Include stable author identities, merges and multiple refs, branches that diverge and rejoin, plus separate shallow-clone, worktree, and large-diff cases. Record fixture generation inputs and version. Use a representative non-sensitive repository only with authorization.
