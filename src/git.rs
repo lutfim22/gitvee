@@ -1,0 +1,164 @@
+use std::{
+    env, io,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Repository {
+    pub(crate) root: PathBuf,
+    pub(crate) head: Head,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Head {
+    Branch(String),
+    Unborn(String),
+    Detached(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OpenError {
+    GitMissing,
+    FolderUnavailable,
+    NotWorkingTree,
+    UntrustedOwnership,
+    ReadFailed,
+}
+
+#[cfg(windows)]
+const GIT_EXECUTABLE: &str = "git.exe";
+#[cfg(not(windows))]
+const GIT_EXECUTABLE: &str = "git";
+
+fn find_git() -> Option<PathBuf> {
+    // Resolve against absolute PATH entries before starting a child in the selected folder.
+    env::split_paths(&env::var_os("PATH")?)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join(GIT_EXECUTABLE))
+        .find(|path| path.is_file())
+}
+
+pub(crate) fn open_repository(folder: &Path) -> Result<Repository, OpenError> {
+    let git = find_git().ok_or(OpenError::GitMissing)?;
+    read_repository(&git, folder)
+}
+
+fn read_repository(git: &Path, folder: &Path) -> Result<Repository, OpenError> {
+    if !folder.is_dir() {
+        return Err(OpenError::FolderUnavailable);
+    }
+
+    let root = run(git, folder, &["rev-parse", "--show-toplevel"])?;
+    if !root.status.success() {
+        return Err(discovery_error(&root.stderr));
+    }
+    let root = parse_path(line(&root.stdout))?;
+    if !root.is_absolute() {
+        return Err(OpenError::ReadFailed);
+    }
+
+    // Read the symbolic branch independently so an unborn branch still has a name.
+    let branch = run(git, &root, &["symbolic-ref", "--quiet", "HEAD"])?;
+    let id = run(git, &root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    let head = match (branch.status.code(), id.status.code()) {
+        (Some(0), Some(0 | 1)) => {
+            let name = line(&branch.stdout)
+                .strip_prefix(b"refs/heads/")
+                .filter(|name| !name.is_empty())
+                .ok_or(OpenError::ReadFailed)?;
+            let name = String::from_utf8_lossy(name).into_owned();
+            if id.status.success() {
+                Head::Branch(name)
+            } else {
+                Head::Unborn(name)
+            }
+        }
+        (Some(1), Some(0)) => {
+            let id = line(&id.stdout);
+            if !matches!(id.len(), 40 | 64) || !id.iter().all(u8::is_ascii_hexdigit) {
+                return Err(OpenError::ReadFailed);
+            }
+            Head::Detached(String::from_utf8_lossy(&id[..12]).into_owned())
+        }
+        _ => {
+            return Err(discovery_error(if branch.status.code() == Some(128) {
+                &branch.stderr
+            } else {
+                &id.stderr
+            }));
+        }
+    };
+
+    Ok(Repository { root, head })
+}
+
+fn run(git: &Path, folder: &Path, args: &[&str]) -> Result<Output, OpenError> {
+    let mut command = Command::new(git);
+    command
+        .current_dir(folder)
+        .args(args)
+        .stdin(Stdio::null())
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // A Git shell may target a different repository through its environment.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_NAMESPACE");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    command.output().map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound if !git.is_file() => OpenError::GitMissing,
+        _ if !folder.is_dir() => OpenError::FolderUnavailable,
+        _ => OpenError::ReadFailed,
+    })
+}
+
+fn discovery_error(stderr: &[u8]) -> OpenError {
+    let diagnostic = String::from_utf8_lossy(stderr);
+    if diagnostic.contains("detected dubious ownership") {
+        OpenError::UntrustedOwnership
+    } else if diagnostic.contains("not a git repository")
+        || diagnostic.contains("this operation must be run in a work tree")
+    {
+        OpenError::NotWorkingTree
+    } else {
+        OpenError::ReadFailed
+    }
+}
+
+fn line(bytes: &[u8]) -> &[u8] {
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    // Git for Windows can write CRLF. Unix paths can legitimately end in CR.
+    #[cfg(windows)]
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    bytes
+}
+
+#[cfg(unix)]
+fn parse_path(bytes: &[u8]) -> Result<PathBuf, OpenError> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::OsStr::from_bytes(bytes).into())
+}
+
+#[cfg(not(unix))]
+fn parse_path(bytes: &[u8]) -> Result<PathBuf, OpenError> {
+    // Git for Windows emits UTF-8 paths. PathBuf converts them to native Windows strings.
+    std::str::from_utf8(bytes)
+        .map(PathBuf::from)
+        .map_err(|_| OpenError::ReadFailed)
+}
+
+#[cfg(test)]
+mod tests;

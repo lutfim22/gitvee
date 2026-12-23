@@ -1,6 +1,6 @@
 # GitVee architecture
 
-This guide proposes how to grow the [Phase 0 spike](PHASE_0.md) into a Windows-first Rust application. The [project handoff](PROJECT_HANDOFF.md) defines the product requirements. GPUI remains a candidate until the owner reviews the [Windows measurements](WINDOWS_BENCHMARK.md).
+This guide describes how GitVee grows from the [Phase 0 spike](PHASE_0.md) into a Windows-first Rust application. The [project handoff](PROJECT_HANDOFF.md) defines the product requirements. Phase 1 uses GPUI under the [Phase 0 decision](WINDOWS_BENCHMARK.md#phase-0-framework-decision).
 
 ## Start with one package
 

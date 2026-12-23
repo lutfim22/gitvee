@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod application;
 mod editor;
+mod git;
 mod graph;
 mod ui;
 
@@ -8,7 +10,7 @@ use gpui::{
     App, AppContext, Bounds, Pixels, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px,
     size,
 };
-use ui::SpikeView;
+use ui::WorkspaceView;
 
 const APP_TITLE: &str = "GitVee";
 
@@ -31,7 +33,7 @@ fn main() {
         .run(|cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(900.0), px(620.0)), cx);
             let opening = cx.open_window(window_options(bounds), |window, cx| {
-                cx.new(|cx| SpikeView::new(window, cx))
+                cx.new(|cx| WorkspaceView::new(window, cx))
             });
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {

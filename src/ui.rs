@@ -1,11 +1,13 @@
 mod diff;
 mod history;
+mod repository;
 mod viewport_scroll;
 
 use gpui::{Context, Entity, Focusable, IntoElement, Render, Role, Window, div, prelude::*, rgb};
 
 use diff::DiffView;
 use history::HistoryView;
+use repository::RepositoryBar;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Surface {
@@ -13,15 +15,17 @@ enum Surface {
     Diff,
 }
 
-pub(crate) struct SpikeView {
+pub(crate) struct WorkspaceView {
+    repository: Entity<RepositoryBar>,
     history: Entity<HistoryView>,
     diff: Entity<DiffView>,
     surface: Surface,
 }
 
-impl SpikeView {
+impl WorkspaceView {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
+            repository: cx.new(|_| RepositoryBar::default()),
             history: cx.new(|cx| HistoryView::new(window, cx)),
             diff: cx.new(DiffView::new),
             surface: Surface::History,
@@ -39,7 +43,7 @@ impl SpikeView {
     }
 }
 
-impl Render for SpikeView {
+impl Render for WorkspaceView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
@@ -47,6 +51,7 @@ impl Render for SpikeView {
             .flex_col()
             .bg(rgb(0x11161d))
             .text_color(rgb(0xeaf0f8))
+            .child(self.repository.clone())
             .child(
                 div()
                     .flex()
