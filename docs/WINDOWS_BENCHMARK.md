@@ -36,6 +36,24 @@ Median launch / median idle memory:
 Notes (stalls, anomalies, helper processes):
 ```
 
+### Recorded synthetic baseline
+
+The owner reported five repeat launches on Windows using the graph and diff spike. The [PR #10 Windows workflow](https://github.com/lutfim22/gitvee/actions/runs/51296805073) was the supplied test build. The executable version was not independently recorded during the trials.
+
+| Trial | Launch (s) | Idle memory (MB) | Idle CPU (%) |
+| --- | ---: | ---: | ---: |
+| 1 | 2.03 | 59.4 | 0.2 |
+| 2 | 2.08 | 59.2 | 0.8 |
+| 3 | 1.44 | 59.2 | 0.6 |
+| 4 | 1.64 | 59.3 | 0.0 |
+| 5 | 1.63 | 59.4 | 0.4 |
+| Median | 1.64 | 59.3 | 0.4 |
+| Range | 1.44–2.08 | 59.2–59.4 | 0.0–0.8 |
+
+History and diff scrolling were reported smooth across all five trials. The process exited in all five trials.
+
+CPU values represent one reported reading per trial. Memory units are preserved as reported. The exact memory counter, timing tool, Windows build, hardware, driver, refresh rate, and power mode were not reported. Scroll observations are qualitative. Frame times, peak resource use, and a matching Fork run were not measured.
+
 ## Environment and fixtures
 
 Use the procedure below for the comparative benchmark once both clients can open the same local fixture. Match repository state, history range, diff, avatar settings, and visible viewport. Record the Fork and Git versions. Keep the synthetic baseline separate from those results.
