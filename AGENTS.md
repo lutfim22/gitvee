@@ -3,6 +3,7 @@
 ## Scope and language
 
 - Read [the project handoff](docs/PROJECT_HANDOFF.md) first. It is the primary source of product requirements and approved decisions. See the [Phase 0 plan](docs/PHASE_0.md) for proposed work and exit criteria.
+- Use the [architecture guide](docs/ARCHITECTURE.md) to place new code and choose tests. For an approved read-only review, see the [GitVee review skill](.agents/skills/gitvee-review/SKILL.md).
 - Use Indonesian for all owner-facing communication. Use English for code, identifiers, comments, tests, documentation, issues, commits, PRs, release notes, and technical reports.
 - Before each new actionable step or material scope change, present its scope, expected result, acceptance criteria, recommended available model and reasoning effort, and a brief rationale in Indonesian. Ask the owner to confirm the step and select or apply the configuration. Wait for confirmation. Ask which options are available if unknown. Report model or effort changes only when verified.
 - Inspect repository state, relevant docs, and existing issues before acting on an approved step. Keep changes small and use a dedicated branch. Ask before changing an approved product decision. Phase 0 starts with planning. Obtain owner approval before implementing the technical spike or production features.
