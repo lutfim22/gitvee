@@ -18,6 +18,7 @@ const LANE_COLORS: [u32; 5] = [0x79b8ff, 0xe6a977, 0x85d5ab, 0xc6a6f8, 0xf79db7]
 const ROW_HEIGHT: f32 = 40.0;
 const LANE_WIDTH: f32 = 38.0;
 const GRAPH_PADDING: f32 = 14.0;
+const BRANCH_CORNER_RADIUS: f32 = 8.0;
 const ID_WIDTH: f32 = 86.0;
 const AUTHOR_WIDTH: f32 = 156.0;
 
@@ -261,11 +262,13 @@ fn history_badge(label: &'static str) -> Div {
 
 fn commit_node(lane: usize, is_merge: bool, initials: &'static str) -> Div {
     let accent = lane_color(lane);
-    let node = div()
+    let diameter = if is_merge { 14.0 } else { 26.0 };
+    div()
         .absolute()
-        .left(px(lane_center(lane) - 13.0))
-        .top(px((ROW_HEIGHT - 26.0) / 2.0))
-        .size(px(26.0))
+        .left(px(lane_center(lane) - diameter / 2.0))
+        .top(px((ROW_HEIGHT - diameter) / 2.0))
+        .size(px(diameter))
+        .rounded_full()
         .border_1()
         .border_color(accent)
         .bg(rgb(PANEL))
@@ -273,29 +276,11 @@ fn commit_node(lane: usize, is_merge: bool, initials: &'static str) -> Div {
         .text_xs()
         .flex()
         .items_center()
-        .justify_center();
-
-    if is_merge {
-        node.rounded_md().child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| {
-                    let mut path = PathBuilder::stroke(px(1.5));
-                    let at = |x, y| bounds.origin + point(px(x), px(y));
-                    path.move_to(at(5.0, 2.0));
-                    path.line_to(at(5.0, 14.0));
-                    path.move_to(at(5.0, 7.0));
-                    path.curve_to(at(12.0, 14.0), at(12.0, 7.0));
-                    if let Ok(path) = path.build() {
-                        window.paint_path(path, accent);
-                    }
-                },
-            )
-            .size(px(16.0)),
-        )
-    } else {
-        node.rounded_full().child(initials)
-    }
+        .justify_center()
+        .when(is_merge, |node| {
+            node.child(div().size(px(8.0)).rounded_full().bg(accent))
+        })
+        .when(!is_merge, |node| node.child(initials))
 }
 
 fn paint_segment(window: &mut Window, bounds: gpui::Bounds<gpui::Pixels>, segment: Segment) {
@@ -312,12 +297,19 @@ fn paint_segment(window: &mut Window, bounds: gpui::Bounds<gpui::Pixels>, segmen
         path = path.dash_array(&[px(3.0), px(3.0)]);
     }
     path.move_to(origin);
-    if from == to {
-        path.line_to(target);
-    } else {
-        let middle_y = origin.y + (target.y - origin.y) * 0.5;
-        path.cubic_bezier_to(target, point(origin.x, middle_y), point(target.x, middle_y));
+    if from != to {
+        // Run sideways at the junction, then turn into the next row's vertical lane.
+        let radius = px(BRANCH_CORNER_RADIUS)
+            .min(px(LANE_WIDTH * from.abs_diff(to) as f32))
+            .min(target.y - origin.y);
+        let horizontal = if to > from { radius } else { -radius };
+        path.line_to(point(target.x - horizontal, origin.y));
+        path.curve_to(
+            point(target.x, origin.y + radius),
+            point(target.x, origin.y),
+        );
     }
+    path.line_to(target);
     if let Ok(path) = path.build() {
         window.paint_path(path, lane_color(to));
     }
