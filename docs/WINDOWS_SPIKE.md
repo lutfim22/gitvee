@@ -22,14 +22,17 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 1. Download `gitvee-windows-x64-spike` from a successful **Windows x64** workflow run and record its commit.
 2. Extract the ZIP. Open `target/x86_64-pc-windows-msvc/release/gitvee.exe` on Windows 11 x64.
 3. Confirm that the GitVee window opens and **Commit history** shows **100,000 commits**. The first row is a merge with two colored paths. Scroll a few rows past it. The second lane should stay visible between rows until its side commit comes into view. Keep scrolling until both lanes rejoin. Resize the window and confirm text stays inside its column and graph edges stay aligned with the avatar circles.
-4. Close the window. Check Task Manager or run `Get-Process gitvee -ErrorAction SilentlyContinue` in PowerShell. A successful exit leaves no GitVee process.
-5. Record the Windows build, GPU, driver, and any startup or rendering errors in issue #6.
+4. Confirm that the first merge uses a junction glyph in place of an author circle. Drag the scrollbar thumb to the bottom and check that the last row is visible. Press Home and End with the graph focused, then Page Up and Page Down. Check that the thumb follows wheel and keyboard input and that the clipped branch remains connected during scrolling.
+5. Close the window. Check Task Manager or run `Get-Process gitvee -ErrorAction SilentlyContinue` in PowerShell. A successful exit leaves no GitVee process.
+6. Record the Windows build, GPU, driver, and any startup or rendering errors in the issue linked by the artifact's pull request.
 
 The automated checks cover window options and pure graph layout, including a viewport with an edge whose endpoints are outside the visible rows. An interactive launch, scroll and resize are separate checks. If a release executable fails before showing a window, run a debug build from a terminal with `cargo run --locked --target x86_64-pc-windows-msvc` to collect startup diagnostics.
 
 ## Graph data and viewport
 
 The fixture repeats a branch and merge in blocks of 48 commits. The side branch spans 40 rows in each full block, so it crosses a typical viewport. The oldest row ends at a synthetic history boundary. The fixture generator and layout run once on the background executor. The layout stores row-local segments, including vertical lines through rows whose commit belongs to another lane. GPUI's uniform list builds only the rows it requests for measurement and display, and clips their rendering to the viewport.
+
+The scrollbar and keyboard navigation share the list's scroll offset. Dragging keeps the original grab point on the thumb. Clicking the track pages in that direction. Use Up or Down to move one row and Page Up or Page Down to move approximately one viewport. Home and End jump to the start and end. The junction glyph identifies commits with multiple parents. Ordinary commits retain circular author initials.
 
 This spike stores the fixture and computed segments in memory. It accepts child-before-parent data and models missing parents as local boundaries. Loading real Git history, preserving lanes across data pages, and bounding the layout cache remain separate work. A successful smoke test provides functional evidence. Use the [benchmark protocol](WINDOWS_BENCHMARK.md) for resource and responsiveness measurements.
 
