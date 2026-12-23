@@ -1,11 +1,13 @@
 use std::rc::Rc;
 
 use gpui::{
-    Context, Div, IntoElement, PathBuilder, Render, Rgba, Window, canvas, div, point, prelude::*,
-    px, rgb, uniform_list,
+    AnyElement, Context, Div, IntoElement, MouseButton, PathBuilder, Render, Rgba, Role, Window,
+    canvas, div, point, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::graph::{COMMIT_COUNT, History, LayoutError, Row, Segment, synthetic_commits};
+
+use super::history_scroll::{HistoryScroll, RAIL_WIDTH};
 
 const BACKGROUND: u32 = 0x11161d;
 const PANEL: u32 = 0x18202a;
@@ -21,10 +23,11 @@ const AUTHOR_WIDTH: f32 = 156.0;
 
 pub(crate) struct HistoryView {
     history: Option<Result<Rc<History>, LayoutError>>,
+    scroll: HistoryScroll,
 }
 
 impl HistoryView {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let layout = cx
             .background_executor()
             .spawn(async { History::layout(synthetic_commits(COMMIT_COUNT)) });
@@ -37,7 +40,12 @@ impl HistoryView {
             });
         })
         .detach();
-        Self { history: None }
+        let focus = cx.focus_handle().tab_stop(true);
+        focus.focus(window, cx);
+        Self {
+            history: None,
+            scroll: HistoryScroll::new(focus),
+        }
     }
 }
 
@@ -53,11 +61,12 @@ impl Render for HistoryView {
         };
 
         let content = match &self.history {
-            Some(Ok(history)) => render_history(Rc::clone(history)),
+            Some(Ok(history)) => render_history(Rc::clone(history), &self.scroll),
             Some(Err(error)) => div()
                 .p_6()
-                .child(format!("Could not lay out the fixture: {error:?}")),
-            None => div(),
+                .child(format!("Could not lay out the fixture: {error:?}"))
+                .into_any_element(),
+            None => div().into_any_element(),
         };
 
         div()
@@ -92,14 +101,34 @@ impl Render for HistoryView {
     }
 }
 
-fn render_history(history: Rc<History>) -> Div {
+fn render_history(history: Rc<History>, scroll: &HistoryScroll) -> AnyElement {
     let graph_width = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count() as f32);
+    let focus = scroll.focus.clone();
+    let keyboard = scroll.clone();
     div()
+        .id("history-viewport")
+        .role(Role::Group)
+        .aria_label("Commit history")
+        .track_focus(&focus)
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            focus.focus(window, cx)
+        })
+        .on_key_down(move |event, window, cx| {
+            if !event.keystroke.modifiers.modified()
+                && keyboard.handle_key(event.keystroke.key.as_str(), ROW_HEIGHT, window)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        })
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .overflow_hidden()
+        .border_1()
+        .border_color(rgb(BACKGROUND))
+        .focus_visible(|style| style.border_color(rgb(LANE_COLORS[0])))
         .child(
             div()
                 .flex()
@@ -113,44 +142,48 @@ fn render_history(history: Rc<History>) -> Div {
                 .child(div().w(graph_width).pl_4().child("Graph"))
                 .child(div().w(px(ID_WIDTH)).child("Commit"))
                 .child(div().flex_1().child("Subject"))
-                .child(div().w(px(AUTHOR_WIDTH)).child("Author")),
+                .child(div().w(px(AUTHOR_WIDTH + RAIL_WIDTH)).child("Author")),
         )
         .child(
-            uniform_list("commit-history", history.len(), move |range, _, _| {
-                // GPUI requests its measured row or the visible range and clips the paint bounds.
-                let start = range.start;
-                history
-                    .rows_in(range)
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, row)| {
-                        render_row(
-                            row,
-                            history.segments(row).to_vec(),
-                            graph_width,
-                            start + offset,
-                        )
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    uniform_list("commit-history", history.len(), move |range, _, _| {
+                        // GPUI requests its measured row or the visible range and clips the paint bounds.
+                        let start = range.start;
+                        history
+                            .rows_in(range)
+                            .iter()
+                            .enumerate()
+                            .map(|(offset, row)| {
+                                render_row(
+                                    row,
+                                    history.segments(row).to_vec(),
+                                    graph_width,
+                                    start + offset,
+                                )
+                            })
+                            .collect()
                     })
-                    .collect()
-            })
-            .flex_1()
-            .min_h_0(),
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .track_scroll(&scroll.list),
+                )
+                .child(scroll.rail(ROW_HEIGHT)),
         )
+        .into_any_element()
 }
 
 fn render_row(row: &Row, segments: Vec<Segment>, graph_width: gpui::Pixels, index: usize) -> Div {
     let commit = &row.commit;
-    let accent = lane_color(row.lane);
-    let badge = if segments
+    let is_merge = commit.parents.len() > 1;
+    let at_boundary = segments
         .iter()
-        .any(|edge| matches!(edge, Segment::Boundary { .. }))
-    {
-        Some("Boundary")
-    } else if commit.parents.len() > 1 {
-        Some("Merge")
-    } else {
-        None
-    };
+        .any(|edge| matches!(edge, Segment::Boundary { .. }));
 
     div()
         .w_full()
@@ -180,23 +213,7 @@ fn render_row(row: &Row, segments: Vec<Segment>, graph_width: gpui::Pixels, inde
                     )
                     .size_full(),
                 )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(lane_center(row.lane) - 13.0))
-                        .top(px((ROW_HEIGHT - 26.0) / 2.0))
-                        .size(px(26.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(accent)
-                        .bg(rgb(PANEL))
-                        .text_color(accent)
-                        .text_xs()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(commit.author.initials),
-                ),
+                .child(commit_node(row.lane, is_merge, commit.author.initials)),
         )
         .child(
             div()
@@ -215,17 +232,9 @@ fn render_row(row: &Row, segments: Vec<Segment>, graph_width: gpui::Pixels, inde
                 .min_w_0()
                 .gap_2()
                 .pr_3()
-                .when_some(badge, |subject, label| {
-                    subject.child(
-                        div()
-                            .flex_shrink_0()
-                            .rounded_sm()
-                            .bg(rgb(0x263448))
-                            .text_color(rgb(0xc8ddf6))
-                            .text_xs()
-                            .px_2()
-                            .child(label),
-                    )
+                .when(is_merge, |subject| subject.child(history_badge("Merge")))
+                .when(at_boundary, |subject| {
+                    subject.child(history_badge("Boundary"))
                 })
                 .child(div().min_w_0().truncate().child(commit.subject)),
         )
@@ -237,6 +246,56 @@ fn render_row(row: &Row, segments: Vec<Segment>, graph_width: gpui::Pixels, inde
                 .text_color(rgb(SECONDARY))
                 .child(commit.author.name),
         )
+}
+
+fn history_badge(label: &'static str) -> Div {
+    div()
+        .flex_shrink_0()
+        .rounded_sm()
+        .bg(rgb(0x263448))
+        .text_color(rgb(0xc8ddf6))
+        .text_xs()
+        .px_2()
+        .child(label)
+}
+
+fn commit_node(lane: usize, is_merge: bool, initials: &'static str) -> Div {
+    let accent = lane_color(lane);
+    let node = div()
+        .absolute()
+        .left(px(lane_center(lane) - 13.0))
+        .top(px((ROW_HEIGHT - 26.0) / 2.0))
+        .size(px(26.0))
+        .border_1()
+        .border_color(accent)
+        .bg(rgb(PANEL))
+        .text_color(accent)
+        .text_xs()
+        .flex()
+        .items_center()
+        .justify_center();
+
+    if is_merge {
+        node.rounded_md().child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let mut path = PathBuilder::stroke(px(1.5));
+                    let at = |x, y| bounds.origin + point(px(x), px(y));
+                    path.move_to(at(5.0, 2.0));
+                    path.line_to(at(5.0, 14.0));
+                    path.move_to(at(5.0, 7.0));
+                    path.curve_to(at(12.0, 14.0), at(12.0, 7.0));
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, accent);
+                    }
+                },
+            )
+            .size(px(16.0)),
+        )
+    } else {
+        node.rounded_full().child(initials)
+    }
 }
 
 fn paint_segment(window: &mut Window, bounds: gpui::Bounds<gpui::Pixels>, segment: Segment) {

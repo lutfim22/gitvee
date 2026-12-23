@@ -29,7 +29,9 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(900.0), px(620.0)), cx);
-            let opening = cx.open_window(window_options(bounds), |_, cx| cx.new(HistoryView::new));
+            let opening = cx.open_window(window_options(bounds), |window, cx| {
+                cx.new(|cx| HistoryView::new(window, cx))
+            });
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {
                     eprintln!("Failed to open the GitVee window: {error:#}");
