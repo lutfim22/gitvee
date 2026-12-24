@@ -181,6 +181,54 @@ pub(crate) fn patch(root: &Path, file: &FileChange) -> Result<Vec<crate::editor:
     super::inspection::parse_patch(&bytes).map_err(metadata_error)
 }
 
+// Git's sequencer can replace ignored files when applying a tree. Check both
+// directions of a file/directory collision before entering that machinery.
+fn protect_ignored_paths(root: &Path, changes: &[u8]) -> Result<()> {
+    use std::collections::BTreeSet;
+    fn key(bytes: &[u8]) -> String {
+        // A conservative fold also protects case-insensitive working trees.
+        String::from_utf8_lossy(bytes)
+            .trim_end_matches('/')
+            .to_lowercase()
+    }
+    let ignored = read(
+        root,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+    )?;
+    let ignored: BTreeSet<_> = ignored
+        .split(|&c| c == 0)
+        .filter(|p| !p.is_empty())
+        .map(key)
+        .collect();
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    for path in changes.split(|&c| c == 0).filter(|p| !p.is_empty()) {
+        let path = key(path);
+        let prefix = format!("{path}/");
+        let ancestor = path
+            .match_indices('/')
+            .any(|(at, _)| ignored.contains(&path[..at]));
+        let descendant = ignored
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|entry| entry.starts_with(&prefix));
+        if ignored.contains(&path) || ancestor || descendant {
+            return Err(
+                "An ignored local path overlaps this change. Move it to a safe location before retrying.",
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn execute(root: &Path, expected: &Status, request: &Request) -> Result<()> {
     use Action::*;
     let _guard = WRITER
@@ -259,16 +307,38 @@ pub(crate) fn execute(root: &Path, expected: &Status, request: &Request) -> Resu
                 return Err("Enter a valid literal ref name.");
             }
             match action {
-                CreateBranch => cmd.args(["switch", "-c", arg]),
-                Switch => cmd.args(["switch", "--no-guess", "--", arg]),
+                CreateBranch => cmd.args(["switch", "--no-overwrite-ignore", "-c", arg]),
+                Switch => cmd.args(["switch", "--no-overwrite-ignore", "--no-guess", "--", arg]),
                 Tag => cmd.args(["tag", "--", arg]),
-                _ => cmd.args(["merge", "--no-edit", "--", &reference]),
+                _ => cmd.args([
+                    "merge",
+                    "--no-overwrite-ignore",
+                    "--no-edit",
+                    "--",
+                    &reference,
+                ]),
             };
         }
         Stash => {
             cmd.args(["stash", "push", "--include-untracked"]);
         }
         ApplyStash => {
+            let stash = state.stash.as_deref().ok_or(STALE)?;
+            let changes = read(
+                root,
+                &[
+                    "diff-tree",
+                    "-r",
+                    "--no-commit-id",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    &format!("{stash}^1"),
+                    stash,
+                    "--",
+                ],
+            )?;
+            protect_ignored_paths(root, &changes)?;
             cmd.args([
                 "stash",
                 "apply",
@@ -282,16 +352,31 @@ pub(crate) fn execute(root: &Path, expected: &Status, request: &Request) -> Resu
         Pull | Push => {
             let branch = state.remote_branch(arg).ok_or(STALE)?;
             if action == Pull {
+                // Fetch first so the fast-forward can use merge's ignored-file protection.
                 cmd.args([
-                    "pull",
-                    "--ff-only",
-                    "--no-rebase",
-                    "--no-autostash",
+                    "fetch",
                     "--no-recurse-submodules",
                     "--",
                     arg,
                     &format!("refs/heads/{branch}"),
                 ]);
+                run_mutation(cmd)?;
+                let target = read(root, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
+                let target = parse_id(line(&target)).ok_or(STALE)?;
+                if status(root)? != state {
+                    return Err(STALE);
+                }
+                cmd = git(root)?;
+                cmd.env("GIT_ALLOW_PROTOCOL", "")
+                    .env("GIT_MERGE_AUTOEDIT", "no")
+                    .args([
+                        "merge",
+                        "--ff-only",
+                        "--no-autostash",
+                        "--no-overwrite-ignore",
+                        "--",
+                        target,
+                    ]);
             } else {
                 if read(
                     root,
@@ -315,6 +400,21 @@ pub(crate) fn execute(root: &Path, expected: &Status, request: &Request) -> Resu
             if parse_id(arg.as_bytes()).is_none() {
                 return Err("Enter the full commit ID.");
             }
+            let changes = read(
+                root,
+                &[
+                    "diff-tree",
+                    "--root",
+                    "-r",
+                    "--no-commit-id",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    arg,
+                    "--",
+                ],
+            )?;
+            protect_ignored_paths(root, &changes)?;
             cmd.args([
                 if action == CherryPick {
                     "cherry-pick"
@@ -342,6 +442,10 @@ pub(crate) fn execute(root: &Path, expected: &Status, request: &Request) -> Resu
             ]);
         }
     }
+    run_mutation(cmd)
+}
+
+fn run_mutation(mut cmd: std::process::Command) -> Result<()> {
     // Drain diagnostics even after reaching the display limit so a verbose hook cannot block Git.
     let mut child = cmd
         .stdout(Stdio::null())
