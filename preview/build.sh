@@ -22,10 +22,17 @@ if [ "${VERCEL:-}" = 1 ]; then
         exit 1
     fi
 fi
-if [ -n "$revision" ] && ! printf '%s\n' "$revision" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$'; then
-    echo 'Invalid Git revision for the web preview.' >&2
-    exit 1
-fi
+case "$revision" in
+    *[!0-9a-f]*) revision_length=invalid ;;
+    *) revision_length=${#revision} ;;
+esac
+case "$revision_length" in
+    0|40|64) ;;
+    *)
+        echo 'Invalid Git revision for the web preview.' >&2
+        exit 1
+        ;;
+esac
 
 cargo build --locked --release --target wasm32-unknown-unknown \
     --features web-preview --bin gitvee-web-preview
