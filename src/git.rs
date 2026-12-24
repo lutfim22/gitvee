@@ -159,6 +159,14 @@ fn command(git: &Path, folder: &Path) -> Command {
 }
 
 fn read_metadata(command: &mut Command, limit: u64) -> Result<Vec<u8>, MetadataError> {
+    read_bounded(command, limit, false)
+}
+
+fn read_bounded(
+    command: &mut Command,
+    limit: u64,
+    allow_diff_exit: bool,
+) -> Result<Vec<u8>, MetadataError> {
     let mut child = command
         .env("GIT_ALLOW_PROTOCOL", "")
         .stdout(Stdio::piped())
@@ -181,7 +189,7 @@ fn read_metadata(command: &mut Command, limit: u64) -> Result<Vec<u8>, MetadataE
     if too_large {
         return Err(MetadataError::OutputLimit);
     }
-    if read.is_err() || !status.success() {
+    if read.is_err() || !(status.success() || allow_diff_exit && status.code() == Some(1)) {
         return Err(MetadataError::ReadFailed);
     }
 
@@ -231,5 +239,6 @@ fn parse_path(bytes: &[u8]) -> Result<PathBuf, OpenError> {
         .map_err(|_| OpenError::ReadFailed)
 }
 
+pub(crate) mod operations;
 #[cfg(test)]
 mod tests;

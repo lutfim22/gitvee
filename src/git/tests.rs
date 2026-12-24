@@ -405,3 +405,195 @@ fn enumerates_stash_tips_and_linked_worktrees() {
                 && entry.tip.is_some())
     );
 }
+
+mod operations {
+    use super::*;
+    use crate::domain::operations::{Action, Area, InProgress, Request, Status};
+    use crate::git::operations::{execute, patch, status};
+
+    fn run_action(root: &Path, action: Action, argument: &str) -> Result<(), &'static str> {
+        execute(
+            root,
+            &status(root)?,
+            &Request {
+                action,
+                argument: argument.into(),
+                file: None,
+            },
+        )
+    }
+
+    fn configure(fixture: &Fixture, root: &Path) {
+        fixture.git(root, &["config", "core.autocrlf", "false"]);
+        fixture.git(root, &["config", "user.name", "GitVee Tests"]);
+        fixture.git(root, &["config", "user.email", "gitvee@example.test"]);
+        fixture.git(root, &["config", "commit.gpgSign", "false"]);
+    }
+
+    fn stage(root: &Path, snapshot: &Status, area: Area) -> Result<(), &'static str> {
+        let file = snapshot
+            .files
+            .iter()
+            .find(|file| file.area == area)
+            .unwrap()
+            .clone();
+        execute(
+            root,
+            snapshot,
+            &Request {
+                action: if area == Area::Staged {
+                    Action::Unstage
+                } else {
+                    Action::Stage
+                },
+                argument: String::new(),
+                file: Some(file),
+            },
+        )
+    }
+
+    #[test]
+    fn stages_literal_files_and_preserves_content_across_unstage_amend_and_stash() {
+        let fixture = Fixture::new();
+        let root = fixture.init();
+        configure(&fixture, &root);
+        let name = "-[draft].txt";
+        fs::write(root.join(name), "first\n").unwrap();
+        let untracked = status(&root).unwrap();
+        assert_eq!(patch(&root, &untracked.files[0]).unwrap()[0].text, "first");
+        stage(&root, &status(&root).unwrap(), Area::Untracked).unwrap();
+        let staged = status(&root).unwrap();
+        assert!(
+            patch(&root, &staged.files[0])
+                .unwrap()
+                .iter()
+                .any(|line| line.text == "first")
+        );
+        stage(&root, &staged, Area::Staged).unwrap();
+        assert!(stage(&root, &staged, Area::Staged).is_err());
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"first\n");
+        stage(&root, &status(&root).unwrap(), Area::Untracked).unwrap();
+        run_action(&root, Action::Commit, "Root").unwrap();
+        let original = status(&root).unwrap().head;
+        run_action(&root, Action::Amend, "Amended").unwrap();
+        assert_ne!(status(&root).unwrap().head, original);
+        run_action(&root, Action::CreateBranch, "topic").unwrap();
+        run_action(&root, Action::Tag, "v1").unwrap();
+        fs::write(root.join(name), "second\n").unwrap();
+        assert!(
+            patch(&root, &status(&root).unwrap().files[0])
+                .unwrap()
+                .iter()
+                .any(|line| line.text == "second")
+        );
+        stage(&root, &status(&root).unwrap(), Area::Unstaged).unwrap();
+        fs::write(root.join(name), "third\n").unwrap();
+        assert_eq!(status(&root).unwrap().files.len(), 2);
+        stage(&root, &status(&root).unwrap(), Area::Staged).unwrap();
+        run_action(&root, Action::Stash, "").unwrap();
+        run_action(&root, Action::Switch, "main").unwrap();
+        run_action(&root, Action::ApplyStash, "").unwrap();
+        assert!(status(&root).unwrap().stash.is_some());
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"third\n");
+    }
+
+    #[test]
+    fn staging_a_replaced_file_cannot_add_a_directory_tree() {
+        let fixture = Fixture::new();
+        let root = fixture.init();
+        configure(&fixture, &root);
+        let path = root.join("entry");
+        fs::write(&path, "tracked").unwrap();
+        fixture.git(&root, &["add", "entry"]);
+        run_action(&root, Action::Commit, "Initial").unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("nested"), "private note").unwrap();
+        let before = status(&root).unwrap();
+        assert!(stage(&root, &before, Area::Unstaged).is_err());
+        assert_eq!(status(&root).unwrap(), before);
+    }
+
+    #[test]
+    fn merge_conflict_can_abort_or_continue_after_external_resolution() {
+        let fixture = Fixture::new();
+        let root = fixture.init();
+        configure(&fixture, &root);
+        for (i, content) in ["base", "topic", "main"].iter().enumerate() {
+            if i == 1 {
+                run_action(&root, Action::CreateBranch, "topic").unwrap();
+            }
+            if i == 2 {
+                run_action(&root, Action::Switch, "main").unwrap();
+            }
+            fs::write(root.join("file"), content).unwrap();
+            fixture.git(&root, &["add", "file"]);
+            run_action(&root, Action::Commit, content).unwrap();
+        }
+        let before = status(&root).unwrap();
+        assert!(run_action(&root, Action::Merge, "topic").is_err());
+        let conflict = status(&root).unwrap();
+        assert_eq!(conflict.operation, Some(InProgress::Merge));
+        assert_eq!(conflict.files[0].area, Area::Conflict);
+        assert!(run_action(&root, Action::Continue, "").is_err());
+        run_action(&root, Action::Abort, "").unwrap();
+        assert_eq!(before, status(&root).unwrap());
+        assert!(run_action(&root, Action::Merge, "topic").is_err());
+        fs::write(root.join("file"), "resolved").unwrap();
+        fixture.git(&root, &["add", "file"]);
+        run_action(&root, Action::Continue, "").unwrap();
+        assert_eq!(status(&root).unwrap().operation, None);
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"resolved");
+    }
+
+    #[test]
+    fn publishes_only_the_named_branch_and_pulls_fast_forward_from_a_disposable_remote() {
+        let fixture = Fixture::new();
+        let root = fixture.init();
+        configure(&fixture, &root);
+        fixture.git(&root, &["commit", "--allow-empty", "-m", "Initial"]);
+        fixture.git(&fixture.root, &["init", "--bare", "origin.git"]);
+        fixture.git(&root, &["remote", "add", "origin", "../origin.git"]);
+        run_action(&root, Action::Fetch, "origin").unwrap();
+        run_action(&root, Action::Push, "origin").unwrap();
+        let peer = fixture.root.join("peer");
+        fixture.git(
+            &fixture.root,
+            &["clone", "--branch", "main", "origin.git", "peer"],
+        );
+        fixture.git(&peer, &["commit", "--allow-empty", "-m", "Peer"]);
+        fixture.git(&peer, &["push", "origin", "main"]);
+        assert!(run_action(&root, Action::Push, "origin").is_err());
+        run_action(&root, Action::Pull, "origin").unwrap();
+        assert_eq!(status(&root).unwrap().head, status(&peer).unwrap().head);
+        fixture.git(
+            &root,
+            &["switch", "-c", "local-name", "--track", "origin/main"],
+        );
+        fixture.git(&root, &["commit", "--allow-empty", "-m", "Tracking update"]);
+        assert_eq!(status(&root).unwrap().remote_branch("origin"), Some("main"));
+        run_action(&root, Action::Push, "origin").unwrap();
+        fixture.git(&peer, &["pull", "--ff-only"]);
+        assert_eq!(status(&root).unwrap().head, status(&peer).unwrap().head);
+        assert!(run_action(&root, Action::Fetch, "../other").is_err());
+    }
+
+    #[test]
+    fn cherry_picks_and_reverts_a_single_commit() {
+        let fixture = Fixture::new();
+        let root = fixture.init();
+        configure(&fixture, &root);
+        fixture.git(&root, &["commit", "--allow-empty", "-m", "Root"]);
+        run_action(&root, Action::CreateBranch, "topic").unwrap();
+        fs::write(root.join("file"), "feature").unwrap();
+        fixture.git(&root, &["add", "file"]);
+        run_action(&root, Action::Commit, "Topic").unwrap();
+        let topic = status(&root).unwrap().head.unwrap();
+        run_action(&root, Action::Switch, "main").unwrap();
+        run_action(&root, Action::CherryPick, &topic).unwrap();
+        let picked = status(&root).unwrap().head.unwrap();
+        run_action(&root, Action::Revert, &picked).unwrap();
+        assert!(!root.join("file").exists());
+        assert!(run_action(&root, Action::Revert, "--all").is_err());
+    }
+}

@@ -222,7 +222,7 @@ fn display(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn parse_patch(bytes: &[u8]) -> Result<Vec<DiffLine>, MetadataError> {
+pub(super) fn parse_patch(bytes: &[u8]) -> Result<Vec<DiffLine>, MetadataError> {
     let mut rows = Vec::new();
     let mut hunk = None;
     for bytes in bytes.split_inclusive(|byte| *byte == b'\n') {

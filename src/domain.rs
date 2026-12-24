@@ -74,3 +74,4 @@ pub(crate) struct FileHistory {
 }
 
 pub(crate) mod graph_refs;
+pub(crate) mod operations;
