@@ -18,6 +18,14 @@ The script accepts a different output directory as its first argument. It writes
 
 The embedded IBM Plex Sans and Lilex fonts come from the [pinned GPUI source revision](https://github.com/zed-industries/gpui/tree/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9). The build copies their SIL Open Font License notices to the output.
 
+## Vercel pilot
+
+Use a dedicated Vercel project backed by the GitHub repository. Give its GitHub integration access to `lutfim22/gitvee` and expose [system environment variables](https://vercel.com/docs/environment-variables/system-environment-variables) to Preview builds. The repo root is the Vercel root. [Repository configuration](../vercel.json) sets the build command and output directory. The hosted build installs the pinned Rust toolchain and verifies the downloaded tool archives against their published checksums.
+
+Create a Preview deployment for the pilot branch. Its build requires `VERCEL_GIT_COMMIT_SHA`. The top-right label displays the first 12 characters, and the full SHA is in the page's `gitvee-preview-revision` meta tag. Compare it with the PR head. After a new commit lands on the pilot branch, check that a new deployment reports the new SHA and that the prior deployment still reports its original SHA. Use the individual deployment URLs for this comparison.
+
+Use the preview URL in Android Chrome and follow the browser checklist below. Verify access with the intended Vercel account and keep the Windows check required independently. The configuration disables automatic Git deployments from `main` once it is merged. For the initial Vercel import, select the pilot branch if the dashboard offers a revision selector. If it starts an initial deployment from the current default branch, use the connected project's Deployments page to select the pilot branch before evaluating the preview.
+
 ## Review in a browser
 
 1. Open **Merge demo** in **History** and check that the branches, merge dots and commit text are visible.
