@@ -6,22 +6,24 @@ use gpui::{
 };
 
 use crate::{
-    application::{RepositorySession, open_with_history},
+    application::{RepositoryContents, RepositorySession, load_repository},
     git::{Head, OpenError},
 };
 
-use super::history::HistoryView;
+use super::{branches::BranchesView, history::HistoryView};
 pub(super) struct RepositoryBar {
     history: Entity<HistoryView>,
+    branches: Entity<BranchesView>,
     session: RepositorySession,
     picker_open: bool,
     picker_failed: bool,
 }
 
 impl RepositoryBar {
-    pub(super) fn new(history: Entity<HistoryView>) -> Self {
+    pub(super) fn new(history: Entity<HistoryView>, branches: Entity<BranchesView>) -> Self {
         Self {
             history,
+            branches,
             session: RepositorySession::default(),
             picker_open: false,
             picker_failed: false,
@@ -66,18 +68,22 @@ impl RepositoryBar {
     fn read_folder(&self, folder: PathBuf, cx: &mut Context<Self>) {
         let read = cx
             .background_executor()
-            .spawn(async move { open_with_history(&folder) });
+            .spawn(async move { load_repository(&folder) });
         cx.spawn(async move |bar, cx| {
-            let (metadata, history) = match read.await {
-                Ok((metadata, history)) => (Ok(metadata), Some(history)),
+            let (metadata, contents) = match read.await {
+                Ok((metadata, contents)) => (Ok(metadata), Some(contents)),
                 Err(error) => (Err(error), None),
             };
             let _ = bar.update(cx, |bar, cx| {
                 if let Some(folder) = bar.session.complete_open(metadata) {
                     bar.read_folder(folder, cx);
-                } else if let Some(history) = history {
+                } else if let Some(RepositoryContents { history, branches }) = contents {
                     bar.history
                         .update(cx, |view, cx| view.show_local(history, cx));
+                    bar.branches.update(cx, |view, cx| match branches {
+                        Ok(branches) => view.show(branches, cx),
+                        Err(error) => view.show_error(error, cx),
+                    });
                 }
                 cx.notify();
             });
