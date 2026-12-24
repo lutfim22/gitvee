@@ -31,7 +31,11 @@ fn read(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 pub(crate) fn status(root: &Path) -> Result<Status> {
     let repo = open_repository(root).map_err(|_| "The working tree is unavailable.")?;
-    if repo.root != root {
+    // Git for Windows can expand the runner's short directory names. Accept
+    // equivalent roots but still reject a directory inside another worktree.
+    if repo.root != root
+        && repo.root.canonicalize().map_err(|_| STALE)? != root.canonicalize().map_err(|_| STALE)?
+    {
         return Err(STALE);
     }
     let data = read(

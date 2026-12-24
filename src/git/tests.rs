@@ -453,6 +453,16 @@ mod operations {
     }
 
     #[test]
+    fn status_requires_the_selected_worktree_root() {
+        let fixture = Fixture::new();
+        let root = fixture.init();
+        let nested = root.join("folder");
+        fs::create_dir(&nested).unwrap();
+        assert_eq!(status(&nested.join("..")).unwrap(), status(&root).unwrap());
+        assert!(status(&nested).is_err());
+    }
+
+    #[test]
     fn stages_literal_files_and_preserves_content_across_unstage_amend_and_stash() {
         let fixture = Fixture::new();
         let root = fixture.init();
