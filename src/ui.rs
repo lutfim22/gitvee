@@ -62,8 +62,13 @@ impl WorkspaceView {
         #[cfg(target_arch = "wasm32")]
         let (repository, history, branches) = {
             let fixture = FixtureRepository::default();
-            let history = cx.new(|cx| HistoryView::fixture(window, cx, fixture.commit_count()));
-            let branches = cx.new(|cx| BranchesView::new(Some(fixture.references()), cx));
+            let references = fixture.references();
+            let history = cx.new(|cx| {
+                let mut history = HistoryView::fixture(window, cx, fixture.commit_count());
+                history.show_reference_labels(Some(&references), cx);
+                history
+            });
+            let branches = cx.new(|cx| BranchesView::new(Some(references), cx));
             let repository = cx.new(|_| {
                 RepositoryBar::new(
                     fixture,

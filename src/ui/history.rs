@@ -1,11 +1,14 @@
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use gpui::{
     AnyElement, Context, Div, EventEmitter, IntoElement, PathBuilder, Render, Rgba, Role,
     SharedString, WeakEntity, Window, canvas, div, point, prelude::*, px, rgb, uniform_list,
 };
 
-use crate::graph::{Commit, History, Row, Segment, synthetic_commits};
+use crate::{
+    domain::{ReferenceKind, References},
+    graph::{Commit, History, Row, Segment, synthetic_commits},
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{application::LocalHistory, git::MetadataError};
@@ -28,6 +31,15 @@ const BRANCH_CORNER_RADIUS: f32 = 8.0;
 const ID_WIDTH: f32 = 106.0;
 const AUTHOR_WIDTH: f32 = 156.0;
 
+#[derive(Default)]
+struct ReferenceLabel {
+    name: String,
+    current: bool,
+    extra: usize,
+}
+
+type ReferenceLabels = Arc<HashMap<String, ReferenceLabel>>;
+
 pub(super) struct CommitSelected(pub(super) Commit, pub(super) bool);
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct MoreHistory;
@@ -37,6 +49,7 @@ impl EventEmitter<MoreHistory> for HistoryView {}
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct HistoryState {
     history: Option<Result<Arc<History>, &'static str>>,
+    reference_labels: ReferenceLabels,
     truncated: bool,
     selected: Option<usize>,
     scroll: ViewportScroll,
@@ -48,6 +61,7 @@ impl EventEmitter<CommitSelected> for HistoryView {}
 pub(crate) struct HistoryView {
     selected: Option<usize>,
     history: Option<Result<Arc<History>, &'static str>>,
+    reference_labels: ReferenceLabels,
     local: bool,
     scope: String,
     #[cfg(not(target_arch = "wasm32"))]
@@ -77,6 +91,7 @@ impl HistoryView {
         focus.focus(window, cx);
         Self {
             selected: None,
+            reference_labels: Arc::default(),
             history: None,
             local: false,
             scope: "HEAD".into(),
@@ -123,6 +138,7 @@ impl HistoryView {
     pub(super) fn snapshot(&self) -> HistoryState {
         HistoryState {
             history: self.history.clone(),
+            reference_labels: self.reference_labels.clone(),
             truncated: self.truncated,
             selected: self.selected,
             scroll: self.scroll.clone(),
@@ -133,6 +149,7 @@ impl HistoryView {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn restore(&mut self, state: HistoryState, cx: &mut Context<Self>) {
         self.history = state.history;
+        self.reference_labels = state.reference_labels;
         self.local = true;
         self.truncated = state.truncated;
         self.selected = state.selected;
@@ -148,6 +165,7 @@ impl HistoryView {
         focus.focus(window, cx);
         Self {
             selected: None,
+            reference_labels: Arc::default(),
             history: Some(layout_fixture(count).map(Arc::new)),
             local: false,
             scope: "HEAD".into(),
@@ -168,6 +186,37 @@ impl HistoryView {
 
     pub(super) fn back_to_top(&self, window: &mut Window) {
         self.scroll.back_to_top(window);
+    }
+
+    pub(super) fn show_reference_labels(
+        &mut self,
+        references: Option<&References>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut labels: HashMap<String, ReferenceLabel> = HashMap::new();
+        if let Some(references) = references {
+            for reference in &references.entries {
+                if !matches!(
+                    reference.kind,
+                    ReferenceKind::Branch | ReferenceKind::Tag | ReferenceKind::Remote
+                ) {
+                    continue;
+                }
+                let Some(tip) = &reference.tip else { continue };
+                let label = labels.entry(tip.clone()).or_default();
+                if label.name.is_empty() {
+                    label.name.clone_from(&reference.name);
+                } else {
+                    label.extra += 1;
+                }
+                if reference.is_current {
+                    label.current = true;
+                    label.name.clone_from(&reference.name);
+                }
+            }
+        }
+        self.reference_labels = Arc::new(labels);
+        cx.notify();
     }
 
     pub(super) fn reveal(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
@@ -271,6 +320,12 @@ impl Render for HistoryView {
                 Arc::clone(history),
                 &self.scroll,
                 compact,
+                if window.viewport_size().width < px(550.) {
+                    px(74.)
+                } else {
+                    px(ID_WIDTH)
+                },
+                self.reference_labels.clone(),
                 self.selected,
                 cx.weak_entity(),
             ),
@@ -340,14 +395,28 @@ impl Render for HistoryView {
     }
 }
 
+#[derive(Clone, Copy)]
+struct HistoryColumns {
+    graph_width: gpui::Pixels,
+    id_width: gpui::Pixels,
+    compact: bool,
+}
+
 fn render_history(
     history: Arc<History>,
     scroll: &ViewportScroll,
     compact: bool,
+    id_width: gpui::Pixels,
+    reference_labels: ReferenceLabels,
     selected: Option<usize>,
     view: WeakEntity<HistoryView>,
 ) -> AnyElement {
     let graph_width = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count() as f32);
+    let columns = HistoryColumns {
+        graph_width,
+        id_width,
+        compact,
+    };
     let author_width = if compact { 0.0 } else { AUTHOR_WIDTH };
     scroll
         .viewport("history-viewport", "Commit history", ROW_HEIGHT)
@@ -372,7 +441,7 @@ fn render_history(
                 .flex()
                 .flex_col()
                 .size_full()
-                .min_w(graph_width + px(ID_WIDTH + author_width + RAIL_WIDTH + 120.0))
+                .min_w(graph_width + id_width + px(author_width + RAIL_WIDTH + 120.0))
                 .child(
                     div()
                         .flex()
@@ -384,7 +453,7 @@ fn render_history(
                         .text_xs()
                         .text_color(rgb(SECONDARY))
                         .child(div().w(graph_width).pl_4().child("Graph"))
-                        .child(div().w(px(ID_WIDTH)).child("Commit"))
+                        .child(div().w(id_width).child("Commit"))
                         .child(div().flex_1().child("Subject"))
                         .when(!compact, |header| {
                             header.child(div().w(px(AUTHOR_WIDTH + RAIL_WIDTH)).child("Author"))
@@ -405,13 +474,21 @@ fn render_history(
                                     .iter()
                                     .enumerate()
                                     .map(|(offset, row)| {
+                                        let commit = &row.commit;
+                                        let fixture_id;
+                                        let oid = if let Some(oid) = &commit.oid {
+                                            oid
+                                        } else {
+                                            fixture_id = format!("{:06x}", commit.id);
+                                            &fixture_id
+                                        };
                                         render_row(
                                             row,
                                             history.segments(row).to_vec(),
-                                            graph_width,
+                                            columns,
                                             start + offset,
-                                            compact,
                                             selected == Some(start + offset),
+                                            reference_labels.get(oid),
                                         )
                                         .id(("commit-row", start + offset))
                                         .role(Role::Button)
@@ -443,11 +520,16 @@ fn render_history(
 fn render_row(
     row: &Row,
     segments: Vec<Segment>,
-    graph_width: gpui::Pixels,
+    columns: HistoryColumns,
     index: usize,
-    compact: bool,
     selected: bool,
+    reference: Option<&ReferenceLabel>,
 ) -> Div {
+    let HistoryColumns {
+        graph_width,
+        id_width,
+        compact,
+    } = columns;
     let commit = &row.commit;
     let is_merge = commit.parents.len() > 1;
     let at_boundary = segments
@@ -492,8 +574,9 @@ fn render_row(
         )
         .child(
             div()
-                .w(px(ID_WIDTH))
+                .w(id_width)
                 .flex_shrink_0()
+                .truncate()
                 .font_family(MONOSPACE_FONT)
                 .text_xs()
                 .text_color(rgb(SECONDARY))
@@ -513,7 +596,20 @@ fn render_row(
                 .min_w_0()
                 .gap_2()
                 .pr_3()
-                .when(is_merge, |subject| subject.child(history_badge("Merge")))
+                .children(reference.map(|reference| {
+                    let caption = if reference.extra == 0 {
+                        reference.name.clone()
+                    } else {
+                        format!("{} +{}", reference.name, reference.extra)
+                    };
+                    history_badge(caption)
+                        .max_w(px(if compact { 76. } else { 130. }))
+                        .truncate()
+                        .when(reference.current, |badge| badge.bg(rgb(0x2b5075)))
+                }))
+                .when(is_merge && id_width >= px(ID_WIDTH), |subject| {
+                    subject.child(history_badge("Merge"))
+                })
                 .when(at_boundary, |subject| {
                     subject.child(history_badge("Boundary"))
                 })
@@ -543,7 +639,7 @@ fn display_text(text: Cow<'static, str>) -> SharedString {
     }
 }
 
-fn history_badge(label: &'static str) -> Div {
+fn history_badge(label: impl Into<SharedString>) -> Div {
     div()
         .flex_shrink_0()
         .rounded_sm()
@@ -551,7 +647,7 @@ fn history_badge(label: &'static str) -> Div {
         .text_color(rgb(0xc8ddf6))
         .text_xs()
         .px_2()
-        .child(label)
+        .child(label.into())
 }
 
 fn commit_node(lane: usize, is_merge: bool, initials: SharedString) -> Div {
