@@ -24,7 +24,7 @@ Use a dedicated Vercel project backed by the GitHub repository. Give its GitHub 
 
 Create a Preview deployment for the pilot branch. Its build requires `VERCEL_GIT_COMMIT_SHA`. The top-right label displays the first 12 characters, and the full SHA is in the page's `gitvee-preview-revision` meta tag. Compare it with the PR head. After a new commit lands on the pilot branch, check that a new deployment reports the new SHA and that the prior deployment still reports its original SHA. Use the individual deployment URLs for this comparison.
 
-Use the preview URL in Android Chrome and follow the browser checklist below. Verify access with the intended Vercel account and keep the Windows check required independently. The configuration disables automatic Git deployments from `main` once it is merged. For the initial Vercel import, select the pilot branch if the dashboard offers a revision selector. If it starts an initial deployment from the current default branch, use the connected project's Deployments page to select the pilot branch before evaluating the preview.
+Use the preview URL in Android Chrome and follow the browser checklist below. Verify access with the intended Vercel account and keep the Windows check required independently. The configuration disables automatic Git deployments from `main` once it is merged. If the initial import uses the default branch, confirm the repository under **Settings → Git**. Push a commit to the pilot branch, then look for its Preview deployment in the PR checks or the Vercel project deployment list.
 
 ## Review in a browser
 
