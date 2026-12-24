@@ -36,7 +36,7 @@ impl BranchesView {
                 Branches::Message("Open a repository to see its local branches."),
                 Branches::from_list,
             ),
-            scroll: ViewportScroll::new(cx.focus_handle()),
+            scroll: ViewportScroll::new(cx.focus_handle().tab_stop(true)),
         }
     }
 
@@ -102,6 +102,7 @@ impl Render for BranchesView {
 
 fn branch_row(branch: &LocalBranch) -> gpui::Div {
     div()
+        .w_full()
         .flex()
         .items_center()
         .gap_3()

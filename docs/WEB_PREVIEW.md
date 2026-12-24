@@ -1,6 +1,6 @@
 # GitVee web preview
 
-The browser preview runs the shared GPUI workspace, history graph and diff view with local synthetic fixtures. **Merge demo** shows 128 commits and 200 diff rows. **Empty demo** shows the empty history and diff states. Selecting a different fixture resets both scroll positions. Switching between the History and Diff tabs retains their individual positions.
+The browser preview runs the shared GPUI workspace, history graph, diff view and local branch panel with synthetic fixtures. **Merge demo** shows 128 commits, 200 diff rows and seven local branches. **Empty demo** shows the empty history, diff and branch states. Selecting a different fixture resets the scroll positions. Switching between the History and Diff tabs retains their individual positions.
 
 The web entry point uses GPUI's single-threaded browser backend. The browser target uses a read-only fixture selector and excludes native Git processes and file dialogs. The Windows application continues to use its native GPUI backend and the Windows workflow supplies the release executable.
 
@@ -31,7 +31,8 @@ Use the preview URL in Android Chrome and follow the browser checklist below. Ve
 1. Open **Merge demo** in **History** and check that the branches, merge dots and commit text are visible.
 2. Swipe the history to scroll. After any fling stops, tap **Back to top** and verify the first commit reappears.
 3. Tap **Diff** and check that additions and removals are visible. Scroll and switch tabs to check that they retain independent positions.
-4. Select **Empty demo**. Check that History shows no commits and Diff shows no changes. Select **Merge demo** again and confirm the populated views start at the top.
-5. Repeat in portrait and landscape on Android. Record the device, browser version, and any GPU, layout or input problems.
+4. Tap **Branches**. Check that `main` is marked **Current**. Swipe within the panel to reveal `test/large-repository`. Tap **Branches** again to close the panel.
+5. Reopen **Branches**, then select **Empty demo**. Check for **No local branches**. History should show no commits and Diff should show no changes. Select **Merge demo** again and confirm the populated views start at the top.
+6. Repeat in portrait and landscape on Android. Record the device, browser version, and any GPU, layout or input problems.
 
 The browser check covers the shared views and fixture behavior. Use the [Windows checklist](WINDOWS_SPIKE.md) separately for platform behavior and the [Windows benchmark protocol](WINDOWS_BENCHMARK.md) for native performance.
