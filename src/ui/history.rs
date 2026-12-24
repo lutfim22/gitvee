@@ -5,12 +5,13 @@ use gpui::{
     div, point, prelude::*, px, rgb, uniform_list,
 };
 
-use crate::graph::{COMMIT_COUNT, History, Row, Segment, synthetic_commits};
+use crate::graph::{History, Row, Segment, synthetic_commits};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{application::LocalHistory, git::HistoryError};
 
 use super::{
-    group_digits,
+    MONOSPACE_FONT, group_digits,
     viewport_scroll::{RAIL_WIDTH, ViewportScroll},
 };
 
@@ -28,27 +29,24 @@ const ID_WIDTH: f32 = 106.0;
 const AUTHOR_WIDTH: f32 = 156.0;
 
 pub(crate) struct HistoryView {
-    history: Option<Result<Rc<History>, HistoryError>>,
+    history: Option<Result<Rc<History>, &'static str>>,
     local: bool,
     truncated: bool,
     scroll: ViewportScroll,
 }
 
 impl HistoryView {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let layout = cx
             .background_executor()
-            .spawn(async { History::layout(synthetic_commits(COMMIT_COUNT)) });
+            .spawn(async { layout_fixture(crate::graph::COMMIT_COUNT) });
         cx.spawn(async move |view, cx| {
             let result = layout.await;
             // Closing the window drops the view, even if the fixture has not finished.
             let _ = view.update(cx, |view, cx| {
                 if !view.local {
-                    view.history = Some(
-                        result
-                            .map(Rc::new)
-                            .map_err(|_| HistoryError::InvalidMetadata),
-                    );
+                    view.history = Some(result.map(Rc::new));
                     cx.notify();
                 }
             });
@@ -63,6 +61,7 @@ impl HistoryView {
             scroll: ViewportScroll::new(focus),
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn show_local(
         &mut self,
         result: Result<LocalHistory, HistoryError>,
@@ -70,10 +69,42 @@ impl HistoryView {
     ) {
         self.local = true;
         self.truncated = result.as_ref().is_ok_and(|history| history.truncated);
-        self.history = Some(result.map(|history| Rc::new(history.graph)));
-        self.scroll = ViewportScroll::new(self.scroll.focus.clone());
+        self.history = Some(result.map(|history| Rc::new(history.graph)).map_err(
+            |error| match error {
+                HistoryError::OutputLimit => "Git history exceeds the preview size limit.",
+                _ => "Could not read commit history. Reopen the repository to try again.",
+            },
+        ));
+        self.scroll.reset();
         cx.notify();
     }
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn fixture(window: &mut Window, cx: &mut Context<Self>, count: usize) -> Self {
+        let focus = cx.focus_handle().tab_stop(true);
+        focus.focus(window, cx);
+        Self {
+            history: Some(layout_fixture(count).map(Rc::new)),
+            local: false,
+            truncated: false,
+            scroll: ViewportScroll::new(focus),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn show_fixture(&mut self, count: usize, cx: &mut Context<Self>) {
+        self.history = Some(layout_fixture(count).map(Rc::new));
+        self.scroll.reset();
+        cx.notify();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn back_to_top(&self, window: &mut Window) {
+        self.scroll.back_to_top(window);
+    }
+}
+
+fn layout_fixture(count: usize) -> Result<History, &'static str> {
+    History::layout(synthetic_commits(count)).map_err(|_| "Could not lay out the fixture.")
 }
 
 impl gpui::Focusable for HistoryView {
@@ -83,7 +114,8 @@ impl gpui::Focusable for HistoryView {
 }
 
 impl Render for HistoryView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let compact = cfg!(target_arch = "wasm32") && window.viewport_size().width < px(560.0);
         let subtitle = match &self.history {
             Some(Ok(history)) if self.local => {
                 let scope = if self.truncated {
@@ -104,16 +136,14 @@ impl Render for HistoryView {
         let content = match &self.history {
             Some(Ok(history)) if history.len() == 0 => div()
                 .p_6()
-                .child("This checkout has no commits yet.")
-                .into_any_element(),
-            Some(Ok(history)) => render_history(Rc::clone(history), &self.scroll),
-            Some(Err(error)) => div()
-                .p_6()
-                .child(match error {
-                    HistoryError::OutputLimit => "Git history exceeds the preview size limit.",
-                    _ => "Could not read commit history. Reopen the repository to try again.",
+                .child(if self.local {
+                    "This checkout has no commits yet."
+                } else {
+                    "No commits yet."
                 })
                 .into_any_element(),
+            Some(Ok(history)) => render_history(Rc::clone(history), &self.scroll, compact),
+            Some(Err(message)) => div().p_6().child(*message).into_any_element(),
             None => div().into_any_element(),
         };
 
@@ -149,8 +179,9 @@ impl Render for HistoryView {
     }
 }
 
-fn render_history(history: Rc<History>, scroll: &ViewportScroll) -> AnyElement {
+fn render_history(history: Rc<History>, scroll: &ViewportScroll, compact: bool) -> AnyElement {
     let graph_width = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count() as f32);
+    let author_width = if compact { 0.0 } else { AUTHOR_WIDTH };
     scroll
         .viewport("history-viewport", "Commit history", ROW_HEIGHT)
         .overflow_x_scroll()
@@ -159,7 +190,7 @@ fn render_history(history: Rc<History>, scroll: &ViewportScroll) -> AnyElement {
                 .flex()
                 .flex_col()
                 .size_full()
-                .min_w(graph_width + px(ID_WIDTH + AUTHOR_WIDTH + RAIL_WIDTH + 120.0))
+                .min_w(graph_width + px(ID_WIDTH + author_width + RAIL_WIDTH + 120.0))
                 .child(
                     div()
                         .flex()
@@ -173,7 +204,9 @@ fn render_history(history: Rc<History>, scroll: &ViewportScroll) -> AnyElement {
                         .child(div().w(graph_width).pl_4().child("Graph"))
                         .child(div().w(px(ID_WIDTH)).child("Commit"))
                         .child(div().flex_1().child("Subject"))
-                        .child(div().w(px(AUTHOR_WIDTH + RAIL_WIDTH)).child("Author")),
+                        .when(!compact, |header| {
+                            header.child(div().w(px(AUTHOR_WIDTH + RAIL_WIDTH)).child("Author"))
+                        }),
                 )
                 .child(
                     div()
@@ -195,6 +228,7 @@ fn render_history(history: Rc<History>, scroll: &ViewportScroll) -> AnyElement {
                                             history.segments(row).to_vec(),
                                             graph_width,
                                             start + offset,
+                                            compact,
                                         )
                                     })
                                     .collect()
@@ -210,7 +244,13 @@ fn render_history(history: Rc<History>, scroll: &ViewportScroll) -> AnyElement {
         .into_any_element()
 }
 
-fn render_row(row: &Row, segments: Vec<Segment>, graph_width: gpui::Pixels, index: usize) -> Div {
+fn render_row(
+    row: &Row,
+    segments: Vec<Segment>,
+    graph_width: gpui::Pixels,
+    index: usize,
+    compact: bool,
+) -> Div {
     let commit = &row.commit;
     let is_merge = commit.parents.len() > 1;
     let at_boundary = segments
@@ -255,7 +295,7 @@ fn render_row(row: &Row, segments: Vec<Segment>, graph_width: gpui::Pixels, inde
             div()
                 .w(px(ID_WIDTH))
                 .flex_shrink_0()
-                .font_family("Consolas")
+                .font_family(MONOSPACE_FONT)
                 .text_xs()
                 .text_color(rgb(SECONDARY))
                 .child(
@@ -284,14 +324,16 @@ fn render_row(row: &Row, segments: Vec<Segment>, graph_width: gpui::Pixels, inde
                         .child(display_text(commit.subject.clone())),
                 ),
         )
-        .child(
-            div()
-                .w(px(AUTHOR_WIDTH))
-                .flex_shrink_0()
-                .truncate()
-                .text_color(rgb(SECONDARY))
-                .child(display_text(commit.author.name.clone())),
-        )
+        .when(!compact, |row| {
+            row.child(
+                div()
+                    .w(px(AUTHOR_WIDTH))
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_color(rgb(SECONDARY))
+                    .child(display_text(commit.author.name.clone())),
+            )
+        })
 }
 
 fn display_text(text: Cow<'static, str>) -> SharedString {

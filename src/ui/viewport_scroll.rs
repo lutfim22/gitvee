@@ -26,6 +26,15 @@ impl ViewportScroll {
         }
     }
 
+    pub(super) fn reset(&mut self) {
+        *self = Self::new(self.focus.clone());
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn back_to_top(&self, window: &mut Window) {
+        self.move_to(0.0, window);
+    }
+
     pub(super) fn viewport(
         &self,
         id: &'static str,

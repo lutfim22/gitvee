@@ -5,7 +5,19 @@ edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
 publish = false
+default-run = "gitvee"
 
 [dependencies]
 gpui = { version = "=0.3.0", default-features = false }
 gpui_platform = { version = "=0.3.0", default-features = false }
+
+[[bin]]
+name = "gitvee-web-preview"
+path = "src/web_preview.rs"
+required-features = ["web-preview"]
+
+[features]
+web-preview = ["dep:wasm-bindgen"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { version = "=0.2.130", optional = true }

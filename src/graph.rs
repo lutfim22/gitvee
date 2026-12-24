@@ -2,7 +2,9 @@ use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 mod fixture;
 
-pub(crate) use fixture::{COMMIT_COUNT, synthetic_commits};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use fixture::COMMIT_COUNT;
+pub(crate) use fixture::synthetic_commits;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Author {

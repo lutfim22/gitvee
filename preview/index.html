@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>GitVee WebAssembly Preview</title>
+  <style>
+    html, body { height: 100%; margin: 0; overflow: hidden; background: #11161d; color: #eaf0f8; }
+    #status { position: fixed; top: 1rem; left: 1rem; right: 1rem; z-index: 1; font: 1rem system-ui; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <p id="status" role="status">Loading GitVee preview…</p>
+  <script type="module">
+    const status = document.querySelector("#status");
+    window.gitveePreviewReady = () => {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        performance.mark("gitvee-preview-ready");
+        document.documentElement.dataset.ready = "true";
+        status.remove();
+      }));
+    };
+    window.gitveePreviewFailed = (message) => {
+      status.textContent = message;
+    };
+    try {
+      const {default: init} = await import("./gitvee_preview.js");
+      await init();
+    } catch (error) {
+      window.gitveePreviewFailed("GitVee could not start. Try a browser with WebGPU or WebGL2.");
+      console.error(error);
+    }
+  </script>
+</body>
+</html>
