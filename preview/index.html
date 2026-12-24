@@ -3,16 +3,27 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="gitvee-preview-revision" content="@GITVEE_PREVIEW_SHA@">
   <title>GitVee WebAssembly Preview</title>
   <style>
     html, body { height: 100%; margin: 0; overflow: hidden; background: #11161d; color: #eaf0f8; }
+    #revision { position: fixed; top: 1.5rem; right: 1rem; z-index: 1; font: 0.68rem monospace; color: #9baec3; pointer-events: none; margin: 0; }
     #status { position: fixed; top: 1rem; left: 1rem; right: 1rem; z-index: 1; font: 1rem system-ui; pointer-events: none; }
   </style>
 </head>
 <body>
+  <p id="revision" hidden></p>
   <p id="status" role="status">Loading GitVee preview…</p>
   <script type="module">
     const status = document.querySelector("#status");
+    const revision = document.querySelector('meta[name="gitvee-preview-revision"]').content;
+    if (revision) {
+      const label = document.querySelector("#revision");
+      label.textContent = revision.slice(0, 12);
+      label.title = revision;
+      label.setAttribute("aria-label", "Build revision " + revision);
+      label.hidden = false;
+    }
     window.gitveePreviewReady = () => {
       requestAnimationFrame(() => requestAnimationFrame(() => {
         performance.mark("gitvee-preview-ready");
