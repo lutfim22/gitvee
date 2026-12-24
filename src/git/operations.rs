@@ -1,0 +1,381 @@
+use std::{io::Read, path::Path, process::Stdio, sync::Mutex};
+
+use super::{
+    Head, MetadataError, command, find_git, line, open_repository, parse_id, parse_path,
+    read_metadata,
+};
+use crate::domain::operations::{Action, Area, FileChange, InProgress, Request, Status};
+
+const LIMIT: u64 = 1024 * 1024;
+type Result<T> = std::result::Result<T, &'static str>;
+// One process-wide writer also covers multiple tabs pointing at linked worktrees.
+static WRITER: Mutex<()> = Mutex::new(());
+const STALE: &str = "The checkout changed. Refresh and review the operation again.";
+
+fn git(root: &Path) -> Result<std::process::Command> {
+    let mut cmd = command(&find_git().ok_or("Git was not found.")?, root);
+    cmd.arg("--literal-pathspecs");
+    Ok(cmd)
+}
+
+fn metadata_error(error: MetadataError) -> &'static str {
+    match error {
+        MetadataError::OutputLimit => "The result exceeds the 1 MiB review limit.",
+        _ => "Git could not read the working tree.",
+    }
+}
+
+fn read(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    read_metadata(git(root)?.args(args), LIMIT).map_err(metadata_error)
+}
+
+pub(crate) fn status(root: &Path) -> Result<Status> {
+    let repo = open_repository(root).map_err(|_| "The working tree is unavailable.")?;
+    if repo.root != root {
+        return Err(STALE);
+    }
+    let data = read(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    let mut files = Vec::new();
+    for row in data.split(|&b| b == 0).filter(|row| !row.is_empty()) {
+        let [x, y, b' ', path @ ..] = row else {
+            return Err("Invalid Git status record.");
+        };
+        if path.is_empty() || files.len() >= 10000 {
+            return Err("Too many changes to review in one working tree.");
+        }
+        let mut add = |area, code: u8| {
+            files.push(FileChange {
+                path: path.to_vec(),
+                area,
+                code: char::from(code),
+            })
+        };
+        match (*x, *y) {
+            (b'?', b'?') => add(Area::Untracked, b'?'),
+            (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => add(Area::Conflict, b'U'),
+            _ => {
+                if *x != b' ' {
+                    add(Area::Staged, *x);
+                }
+                if *y != b' ' {
+                    add(Area::Unstaged, *y);
+                }
+            }
+        }
+    }
+    let git_dir =
+        parse_path(line(&read(root, &["rev-parse", "--absolute-git-dir"])?)).map_err(|_| STALE)?;
+    let operation = if ["rebase-merge", "rebase-apply", "BISECT_START", "sequencer"]
+        .iter()
+        .any(|m| git_dir.join(m).exists())
+    {
+        Some(InProgress::External)
+    } else if git_dir.join("MERGE_HEAD").exists() {
+        Some(InProgress::Merge)
+    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        Some(InProgress::CherryPick)
+    } else if git_dir.join("REVERT_HEAD").exists() {
+        Some(InProgress::Revert)
+    } else {
+        None
+    };
+    let remotes = String::from_utf8(read(root, &["remote"])?)
+        .map_err(|_| "Unsupported remote name.")?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let stash = read(
+        root,
+        &["for-each-ref", "--format=%(objectname)", "refs/stash"],
+    )?;
+    let upstream = if let Head::Branch(name) = &repo.head {
+        let record = read(
+            root,
+            &[
+                "for-each-ref",
+                "--format=%(upstream:remotename)%00%(upstream:remoteref)",
+                &format!("refs/heads/{name}"),
+            ],
+        )?;
+        let record =
+            std::str::from_utf8(line(&record)).map_err(|_| "Unsupported upstream name.")?;
+        record.split_once('\0').and_then(|(remote, reference)| {
+            Some((
+                remote.to_owned(),
+                reference.strip_prefix("refs/heads/")?.to_owned(),
+            ))
+        })
+    } else {
+        None
+    };
+    Ok(Status {
+        upstream,
+        files,
+        branch: match repo.head {
+            Head::Branch(b) | Head::Unborn(b) => Some(b),
+            _ => None,
+        },
+        head: repo.revision,
+        operation,
+        remotes,
+        stash: parse_id(line(&stash)).map(str::to_owned),
+        index_changes: read(
+            root,
+            &[
+                "diff",
+                "--cached",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "-z",
+                "--no-ext-diff",
+                "--",
+            ],
+        )?,
+    })
+}
+
+pub(crate) fn patch(root: &Path, file: &FileChange) -> Result<Vec<crate::editor::DiffLine>> {
+    let mut cmd = git(root)?;
+    cmd.args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+    ]);
+    if file.area == Area::Untracked {
+        let path = parse_path(&file.path).map_err(|_| STALE)?;
+        let full = root.join(&path);
+        let parent = full
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .ok_or(STALE)?;
+        if !parent.starts_with(root.canonicalize().map_err(|_| STALE)?)
+            || !full
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() || m.is_symlink())
+        {
+            return Err("This file type cannot be previewed.");
+        }
+        cmd.args(["--no-index", "--", "/dev/null"]).arg(path);
+    } else {
+        if file.area == Area::Staged {
+            cmd.arg("--cached");
+        }
+        cmd.arg("--")
+            .arg(parse_path(&file.path).map_err(|_| STALE)?);
+    }
+    let bytes = super::read_bounded(&mut cmd, LIMIT, file.area == Area::Untracked)
+        .map_err(metadata_error)?;
+    super::inspection::parse_patch(&bytes).map_err(metadata_error)
+}
+
+pub(crate) fn execute(root: &Path, expected: &Status, request: &Request) -> Result<()> {
+    use Action::*;
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| "Restart GitVee to recover the operation lock.")?;
+    let state = status(root)?;
+    if &state != expected || !request.action.available(&state) {
+        return Err(STALE);
+    }
+    let action = request.action;
+    let arg = request.argument.as_str();
+    if arg.len() > 8192 || arg.contains('\0') {
+        return Err("Invalid operation input.");
+    }
+    let mut cmd = git(root)?;
+    if action.remote() {
+        if arg.starts_with('-') || !state.remotes.iter().any(|remote| remote == arg) {
+            return Err("Select a configured remote.");
+        }
+    } else {
+        cmd.env("GIT_ALLOW_PROTOCOL", "");
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_MERGE_AUTOEDIT", "no");
+    match action {
+        Stage | Unstage => {
+            let file = request
+                .file
+                .as_ref()
+                .filter(|file| state.files.contains(file))
+                .ok_or(STALE)?;
+            if (action == Unstage) != (file.area == Area::Staged) || file.area == Area::Conflict {
+                return Err(STALE);
+            }
+            let path = parse_path(&file.path).map_err(|_| STALE)?;
+            if root.join(&path).is_dir()
+                || state.files.iter().any(|other| {
+                    other
+                        .path
+                        .strip_prefix(&file.path[..])
+                        .is_some_and(|tail| tail.starts_with(b"/"))
+                })
+            {
+                return Err(
+                    "This path covers a directory or submodule. Review its entries in Git before staging.",
+                );
+            }
+            if action == Stage {
+                cmd.args(["add", "-A"]);
+            } else if state.head.is_some() {
+                cmd.args(["restore", "--staged"]);
+            } else {
+                cmd.args(["rm", "--cached"]);
+            }
+            cmd.arg("--")
+                .arg(parse_path(&file.path).map_err(|_| STALE)?);
+        }
+        Commit | Amend => {
+            if arg.trim().is_empty() {
+                return Err("Enter a commit message.");
+            }
+            cmd.arg("commit");
+            if action == Amend {
+                cmd.arg("--amend");
+            }
+            cmd.args(["-m", arg]);
+        }
+        CreateBranch | Switch | Merge | Tag => {
+            let namespace = if action == Tag { "tags" } else { "heads" };
+            let reference = format!("refs/{namespace}/{arg}");
+            if arg.is_empty()
+                || arg.starts_with('-')
+                || matches!(arg, "HEAD" | "@")
+                || read(root, &["check-ref-format", &reference]).is_err()
+            {
+                return Err("Enter a valid literal ref name.");
+            }
+            match action {
+                CreateBranch => cmd.args(["switch", "-c", arg]),
+                Switch => cmd.args(["switch", "--no-guess", "--", arg]),
+                Tag => cmd.args(["tag", "--", arg]),
+                _ => cmd.args(["merge", "--no-edit", "--", &reference]),
+            };
+        }
+        Stash => {
+            cmd.args(["stash", "push", "--include-untracked"]);
+        }
+        ApplyStash => {
+            cmd.args([
+                "stash",
+                "apply",
+                "--index",
+                state.stash.as_deref().ok_or(STALE)?,
+            ]);
+        }
+        Fetch => {
+            cmd.args(["fetch", "--no-recurse-submodules", "--", arg]);
+        }
+        Pull | Push => {
+            let branch = state.remote_branch(arg).ok_or(STALE)?;
+            if action == Pull {
+                cmd.args([
+                    "pull",
+                    "--ff-only",
+                    "--no-rebase",
+                    "--no-autostash",
+                    "--no-recurse-submodules",
+                    "--",
+                    arg,
+                    &format!("refs/heads/{branch}"),
+                ]);
+            } else {
+                if read(
+                    root,
+                    &["config", "--bool", "--get", &format!("remote.{arg}.mirror")],
+                )
+                .is_ok_and(|v| line(&v) == b"true")
+                {
+                    return Err("Mirroring remotes require a separate explicit workflow.");
+                }
+                cmd.args([
+                    "push",
+                    "--no-follow-tags",
+                    "--recurse-submodules=no",
+                    "--",
+                    arg,
+                    &format!("HEAD:refs/heads/{branch}"),
+                ]);
+            }
+        }
+        CherryPick | Revert => {
+            if parse_id(arg.as_bytes()).is_none() {
+                return Err("Enter the full commit ID.");
+            }
+            cmd.args([
+                if action == CherryPick {
+                    "cherry-pick"
+                } else {
+                    "revert"
+                },
+                "--no-edit",
+                arg,
+            ]);
+        }
+        Continue | Abort => {
+            let verb = match state.operation {
+                Some(InProgress::Merge) => "merge",
+                Some(InProgress::CherryPick) => "cherry-pick",
+                Some(InProgress::Revert) => "revert",
+                _ => return Err(STALE),
+            };
+            cmd.env("GIT_EDITOR", ":").args([
+                verb,
+                if action == Continue {
+                    "--continue"
+                } else {
+                    "--abort"
+                },
+            ]);
+        }
+    }
+    // Drain diagnostics even after reaching the display limit so a verbose hook cannot block Git.
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "Could not start Git.")?;
+    let mut stderr = child.stderr.take().ok_or("Could not read Git's result.")?;
+    let mut diagnostic = Vec::new();
+    let _ = stderr.by_ref().take(16384).read_to_end(&mut diagnostic);
+    let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+    if child.wait().is_ok_and(|s| s.success()) {
+        return Ok(());
+    }
+    let diagnostic = String::from_utf8_lossy(&diagnostic).to_ascii_lowercase();
+    Err(
+        if diagnostic.contains("authentication")
+            || diagnostic.contains("permission denied")
+            || diagnostic.contains("could not read username")
+        {
+            "Authentication failed. Check your Git credential helper or SSH key."
+        } else if diagnostic.contains("could not resolve")
+            || diagnostic.contains("unable to access")
+            || diagnostic.contains("could not connect")
+        {
+            "Remote connection failed. Check the network and remote configuration."
+        } else if diagnostic.contains("non-fast-forward")
+            || diagnostic.contains("fetch first")
+            || diagnostic.contains("fast-forward")
+        {
+            "The branches diverged. Fetch and review their history before retrying."
+        } else if diagnostic.contains("conflict") {
+            "Git reported conflicts. Review the affected files and operation state."
+        } else {
+            "Git declined the operation. Review the refreshed status, ref name, identity, signing and hooks."
+        },
+    )
+}
