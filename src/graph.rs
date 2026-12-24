@@ -18,7 +18,7 @@ pub(crate) struct Commit {
     pub(crate) parents: Vec<usize>,
     pub(crate) author: Author,
     pub(crate) subject: Cow<'static, str>,
-    pub(crate) short_id: Option<String>,
+    pub(crate) oid: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +45,7 @@ pub(crate) struct Row {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LayoutError {
+    SegmentLimit,
     DuplicateCommit(usize),
     DuplicateParent { commit: usize, parent: usize },
     ParentOutOfOrder { commit: usize, parent: usize },
@@ -73,7 +74,11 @@ impl History {
         let mut lanes = Vec::new();
         let mut lane_count = 0;
 
+        const MAX_SEGMENTS: usize = 2_000_000;
         for (row_index, commit) in commits.into_iter().enumerate() {
+            if segments.len() + lanes.len() + commit.parents.len() + 1 > MAX_SEGMENTS {
+                return Err(LayoutError::SegmentLimit);
+            }
             let incoming = find_lane(&lanes, commit.id);
             let lane = incoming.unwrap_or_else(|| open_lane(&lanes));
             let start = segments.len();
@@ -208,7 +213,7 @@ mod tests {
                 initials: "TA".into(),
             },
             subject: "Test commit".into(),
-            short_id: None,
+            oid: None,
         }
     }
 

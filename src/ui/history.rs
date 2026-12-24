@@ -1,11 +1,11 @@
-use std::{borrow::Cow, rc::Rc};
+use std::{borrow::Cow, sync::Arc};
 
 use gpui::{
-    AnyElement, Context, Div, IntoElement, PathBuilder, Render, Rgba, SharedString, Window, canvas,
-    div, point, prelude::*, px, rgb, uniform_list,
+    AnyElement, Context, Div, EventEmitter, IntoElement, PathBuilder, Render, Rgba, Role,
+    SharedString, WeakEntity, Window, canvas, div, point, prelude::*, px, rgb, uniform_list,
 };
 
-use crate::graph::{History, Row, Segment, synthetic_commits};
+use crate::graph::{Commit, History, Row, Segment, synthetic_commits};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{application::LocalHistory, git::MetadataError};
@@ -28,9 +28,30 @@ const BRANCH_CORNER_RADIUS: f32 = 8.0;
 const ID_WIDTH: f32 = 106.0;
 const AUTHOR_WIDTH: f32 = 156.0;
 
+pub(super) struct CommitSelected(pub(super) Commit, pub(super) bool);
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct MoreHistory;
+#[cfg(not(target_arch = "wasm32"))]
+impl EventEmitter<MoreHistory> for HistoryView {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct HistoryState {
+    history: Option<Result<Arc<History>, &'static str>>,
+    truncated: bool,
+    selected: Option<usize>,
+    scroll: ViewportScroll,
+    scope: String,
+}
+
+impl EventEmitter<CommitSelected> for HistoryView {}
+
 pub(crate) struct HistoryView {
-    history: Option<Result<Rc<History>, &'static str>>,
+    selected: Option<usize>,
+    history: Option<Result<Arc<History>, &'static str>>,
     local: bool,
+    scope: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    paging: bool,
     truncated: bool,
     scroll: ViewportScroll,
 }
@@ -46,7 +67,7 @@ impl HistoryView {
             // Closing the window drops the view, even if the fixture has not finished.
             let _ = view.update(cx, |view, cx| {
                 if !view.local {
-                    view.history = Some(result.map(Rc::new));
+                    view.history = Some(result.map(Arc::new));
                     cx.notify();
                 }
             });
@@ -55,8 +76,12 @@ impl HistoryView {
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
         Self {
+            selected: None,
             history: None,
             local: false,
+            scope: "HEAD".into(),
+            #[cfg(not(target_arch = "wasm32"))]
+            paging: false,
             truncated: false,
             scroll: ViewportScroll::new(focus),
         }
@@ -65,26 +90,69 @@ impl HistoryView {
     pub(super) fn show_local(
         &mut self,
         result: Result<LocalHistory, MetadataError>,
+        scope: String,
+        keep_position: bool,
         cx: &mut Context<Self>,
     ) {
+        if !keep_position {
+            self.selected = None;
+            self.scroll.reset();
+        }
+        self.paging = false;
         self.local = true;
+        self.scope = scope;
         self.truncated = result.as_ref().is_ok_and(|history| history.truncated);
-        self.history = Some(result.map(|history| Rc::new(history.graph)).map_err(
-            |error| match error {
-                MetadataError::OutputLimit => "Git history exceeds the preview size limit.",
-                _ => "Could not read commit history. Reopen the repository to try again.",
-            },
-        ));
-        self.scroll.reset();
+        self.history = Some(
+            result
+                .map(|history| history.graph)
+                .map_err(|error| match error {
+                    MetadataError::OutputLimit => "Git history exceeds the preview size limit.",
+                    _ => "Could not read commit history. Reopen the repository to try again.",
+                }),
+        );
         cx.notify();
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_paging(&mut self, paging: bool, cx: &mut Context<Self>) {
+        self.paging = paging;
+        cx.notify();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn snapshot(&self) -> HistoryState {
+        HistoryState {
+            history: self.history.clone(),
+            truncated: self.truncated,
+            selected: self.selected,
+            scroll: self.scroll.clone(),
+            scope: self.scope.clone(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn restore(&mut self, state: HistoryState, cx: &mut Context<Self>) {
+        self.history = state.history;
+        self.local = true;
+        self.truncated = state.truncated;
+        self.selected = state.selected;
+        self.scroll = state.scroll;
+        self.scope = state.scope;
+        self.paging = false;
+        cx.notify();
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(super) fn fixture(window: &mut Window, cx: &mut Context<Self>, count: usize) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
         Self {
-            history: Some(layout_fixture(count).map(Rc::new)),
+            selected: None,
+            history: Some(layout_fixture(count).map(Arc::new)),
             local: false,
+            scope: "HEAD".into(),
+            #[cfg(not(target_arch = "wasm32"))]
+            paging: false,
             truncated: false,
             scroll: ViewportScroll::new(focus),
         }
@@ -92,14 +160,71 @@ impl HistoryView {
 
     #[cfg(target_arch = "wasm32")]
     pub(super) fn show_fixture(&mut self, count: usize, cx: &mut Context<Self>) {
-        self.history = Some(layout_fixture(count).map(Rc::new));
+        self.selected = None;
+        self.history = Some(layout_fixture(count).map(Arc::new));
         self.scroll.reset();
         cx.notify();
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub(super) fn back_to_top(&self, window: &mut Window) {
         self.scroll.back_to_top(window);
+    }
+
+    pub(super) fn reveal(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(Ok(history)) = &self.history else {
+            return false;
+        };
+        let index =
+            history
+                .rows_in(0..history.len())
+                .iter()
+                .position(|row| match &row.commit.oid {
+                    Some(oid) => oid == id,
+                    None => usize::from_str_radix(id, 16).ok() == Some(row.commit.id),
+                });
+        if let Some(index) = index {
+            self.scroll
+                .list
+                .scroll_to_item(index, gpui::ScrollStrategy::Center);
+            self.select(index, false, cx);
+        }
+        index.is_some()
+    }
+
+    fn keyboard_select(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(Ok(history)) = &self.history else {
+            return false;
+        };
+        if history.len() == 0 {
+            return false;
+        }
+        let current = self.selected.unwrap_or(0);
+        let (index, open) = match key {
+            "up" => (current.saturating_sub(1), false),
+            "down" => (
+                (current + usize::from(self.selected.is_some())).min(history.len() - 1),
+                false,
+            ),
+            "enter" => (current, true),
+            _ => return false,
+        };
+        self.scroll
+            .list
+            .scroll_to_item(index, gpui::ScrollStrategy::Top);
+        self.select(index, open, cx);
+        true
+    }
+
+    fn select(&mut self, index: usize, open: bool, cx: &mut Context<Self>) {
+        let Some(Ok(history)) = &self.history else {
+            return;
+        };
+        let Some(row) = history.rows_in(index..index + 1).first() else {
+            return;
+        };
+        self.selected = Some(index);
+        cx.emit(CommitSelected(row.commit.clone(), open));
+        cx.notify();
     }
 }
 
@@ -114,16 +239,16 @@ impl gpui::Focusable for HistoryView {
 }
 
 impl Render for HistoryView {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let compact = cfg!(target_arch = "wasm32") && window.viewport_size().width < px(560.0);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = window.viewport_size().width < px(1430.0);
         let subtitle = match &self.history {
             Some(Ok(history)) if self.local => {
-                let scope = if self.truncated {
-                    "HEAD · First"
-                } else {
-                    "HEAD ·"
-                };
-                format!("{scope} {} commits", group_digits(history.len()))
+                let prefix = if self.truncated { "First " } else { "" };
+                format!(
+                    "{} · {prefix}{} commits",
+                    self.scope,
+                    group_digits(history.len())
+                )
             }
             Some(Ok(history)) => format!(
                 "Synthetic history  ·  {} commits",
@@ -142,7 +267,13 @@ impl Render for HistoryView {
                     "No commits yet."
                 })
                 .into_any_element(),
-            Some(Ok(history)) => render_history(Rc::clone(history), &self.scroll, compact),
+            Some(Ok(history)) => render_history(
+                Arc::clone(history),
+                &self.scroll,
+                compact,
+                self.selected,
+                cx.weak_entity(),
+            ),
             Some(Err(message)) => div().p_6().child(*message).into_any_element(),
             None => div().into_any_element(),
         };
@@ -175,16 +306,67 @@ impl Render for HistoryView {
                             .child(subtitle),
                     ),
             )
+            .children({
+                #[cfg(not(target_arch = "wasm32"))]
+                let control = self.truncated.then(|| {
+                    let limit_reached = self
+                        .history
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok())
+                        .is_some_and(|history| history.len() >= crate::git::MAX_HISTORY_ROWS);
+                    if self.paging || limit_reached {
+                        div()
+                            .id("history-page-status")
+                            .px_4()
+                            .py_1()
+                            .text_xs()
+                            .child(if limit_reached {
+                                "History preview limit reached"
+                            } else {
+                                "Loading more commits…"
+                            })
+                    } else {
+                        super::control("more-history", "Load more")
+                            .mx_4()
+                            .my_1()
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(MoreHistory)))
+                    }
+                });
+                #[cfg(target_arch = "wasm32")]
+                let control: Option<gpui::Stateful<Div>> = None;
+                control
+            })
             .child(content)
     }
 }
 
-fn render_history(history: Rc<History>, scroll: &ViewportScroll, compact: bool) -> AnyElement {
+fn render_history(
+    history: Arc<History>,
+    scroll: &ViewportScroll,
+    compact: bool,
+    selected: Option<usize>,
+    view: WeakEntity<HistoryView>,
+) -> AnyElement {
     let graph_width = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count() as f32);
     let author_width = if compact { 0.0 } else { AUTHOR_WIDTH };
     scroll
         .viewport("history-viewport", "Commit history", ROW_HEIGHT)
         .overflow_x_scroll()
+        .on_key_down({
+            let view = view.clone();
+            move |event, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let handled = view.update(cx, |history, cx| {
+                    history.keyboard_select(&event.keystroke.key, cx)
+                });
+                if matches!(handled, Ok(true)) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }
+        })
         .child(
             div()
                 .flex()
@@ -229,7 +411,21 @@ fn render_history(history: Rc<History>, scroll: &ViewportScroll, compact: bool) 
                                             graph_width,
                                             start + offset,
                                             compact,
+                                            selected == Some(start + offset),
                                         )
+                                        .id(("commit-row", start + offset))
+                                        .role(Role::Button)
+                                        .aria_selected(selected == Some(start + offset))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(0x213044)))
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, _, cx| {
+                                                let _ = view.update(cx, |history, cx| {
+                                                    history.select(start + offset, true, cx)
+                                                });
+                                            }
+                                        })
                                     })
                                     .collect()
                             })
@@ -250,6 +446,7 @@ fn render_row(
     graph_width: gpui::Pixels,
     index: usize,
     compact: bool,
+    selected: bool,
 ) -> Div {
     let commit = &row.commit;
     let is_merge = commit.parents.len() > 1;
@@ -262,7 +459,9 @@ fn render_row(
         .h(px(ROW_HEIGHT))
         .flex()
         .items_center()
-        .bg(rgb(if index.is_multiple_of(2) {
+        .bg(rgb(if selected {
+            0x263e58
+        } else if index.is_multiple_of(2) {
             0x151c24
         } else {
             BACKGROUND
@@ -300,8 +499,9 @@ fn render_row(
                 .text_color(rgb(SECONDARY))
                 .child(
                     commit
-                        .short_id
-                        .clone()
+                        .oid
+                        .as_ref()
+                        .map(|id| id[..id.len().min(12)].to_owned())
                         .unwrap_or_else(|| format!("{:06x}", commit.id)),
                 ),
         )

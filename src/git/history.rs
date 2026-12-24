@@ -1,8 +1,11 @@
+use std::path::Path;
+
 use super::{MetadataError, Repository, command, find_git, parse_id, read_metadata};
 
-const PAGE_SIZE: usize = 500;
+pub(crate) const PAGE_SIZE: usize = 500;
+pub(crate) const MAX_HISTORY_ROWS: usize = 8_000;
 const MAX_PARENTS: usize = 1024;
-const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct HistoryPage {
@@ -19,15 +22,25 @@ pub(crate) struct HistoryCommit {
 }
 
 pub(crate) fn read_history(repository: &Repository) -> Result<HistoryPage, MetadataError> {
-    let Some(revision) = &repository.revision else {
+    read_history_at(&repository.root, repository.revision.as_deref(), PAGE_SIZE)
+}
+
+pub(crate) fn read_history_at(
+    root: &Path,
+    revision: Option<&str>,
+    limit: usize,
+) -> Result<HistoryPage, MetadataError> {
+    let Some(revision) = revision else {
         return Ok(HistoryPage {
             commits: Vec::new(),
             truncated: false,
         });
     };
+    let revision = parse_id(revision.as_bytes()).ok_or(MetadataError::InvalidMetadata)?;
+    let limit = limit.min(MAX_HISTORY_ROWS);
     let git = find_git().ok_or(MetadataError::ReadFailed)?;
     let output = read_metadata(
-        command(&git, &repository.root)
+        command(&git, root)
             .args([
                 "log",
                 "--no-show-signature",
@@ -40,13 +53,13 @@ pub(crate) fn read_history(repository: &Repository) -> Result<HistoryPage, Metad
                 "--format=%H%x00%P%x00%an%x00%s",
                 "-z",
             ])
-            .arg(format!("--max-count={}", PAGE_SIZE + 1))
+            .arg(format!("--max-count={}", limit + 1))
             .arg(revision)
             .arg("--"),
         MAX_OUTPUT_BYTES,
     )?;
 
-    parse_page(&output, PAGE_SIZE)
+    parse_page(&output, limit)
 }
 
 fn parse_page(output: &[u8], limit: usize) -> Result<HistoryPage, MetadataError> {

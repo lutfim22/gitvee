@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use gpui::{
     App, Context, Div, FocusHandle, Focusable, IntoElement, Render, Window, div, prelude::*, px,
     rgb, uniform_list,
@@ -14,33 +16,80 @@ const ROW_HEIGHT: f32 = 24.0;
 const NUMBER_WIDTH: f32 = 62.0;
 const MARKER_WIDTH: f32 = 26.0;
 
+enum DiffContent {
+    Message(&'static str),
+    Fixture(usize),
+    #[cfg(not(target_arch = "wasm32"))]
+    Lines(Rc<Vec<DiffLine>>),
+}
+
+impl DiffContent {
+    fn len(&self) -> usize {
+        match self {
+            Self::Message(_) => 0,
+            Self::Fixture(count) => *count,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Lines(lines) => lines.len(),
+        }
+    }
+}
+
 pub(super) struct DiffView {
-    row_count: usize,
+    title: String,
+    content: Rc<DiffContent>,
     scroll: ViewportScroll,
 }
 
 impl DiffView {
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
-        Self::with_rows(cx, crate::editor::DIFF_LINE_COUNT)
-    }
-
-    pub(super) fn with_rows(cx: &mut Context<Self>, row_count: usize) -> Self {
         Self {
-            row_count,
+            title: String::new(),
+            content: Rc::new(DiffContent::Message("Select a changed file.")),
             scroll: ViewportScroll::new(cx.focus_handle().tab_stop(true)),
         }
     }
-    #[cfg(target_arch = "wasm32")]
-    pub(super) fn show_fixture(&mut self, row_count: usize, cx: &mut Context<Self>) {
-        self.row_count = row_count;
-        self.scroll.reset();
-        cx.notify();
+
+    pub(super) fn show_fixture(&mut self, title: String, rows: usize, cx: &mut Context<Self>) {
+        self.show(title, DiffContent::Fixture(rows), cx);
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(super) fn back_to_top(&self, window: &mut Window) {
-        self.scroll.back_to_top(window);
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn is_loading(&self) -> bool {
+        matches!(*self.content, DiffContent::Message("Reading diff…"))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn show_message(
+        &mut self,
+        title: String,
+        message: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.show(title, DiffContent::Message(message), cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn show_lines(
+        &mut self,
+        title: String,
+        lines: Vec<DiffLine>,
+        cx: &mut Context<Self>,
+    ) {
+        let content = if lines.is_empty() {
+            DiffContent::Message(
+                "No text changes to display. This can be a binary file or a metadata-only change.",
+            )
+        } else {
+            DiffContent::Lines(Rc::new(lines))
+        };
+        self.show(title, content, cx);
+    }
+
+    fn show(&mut self, title: String, content: DiffContent, cx: &mut Context<Self>) {
+        self.title = title;
+        self.content = Rc::new(content);
+        self.scroll.reset();
+        cx.notify();
     }
 }
 
@@ -52,10 +101,13 @@ impl Focusable for DiffView {
 
 impl Render for DiffView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        if self.row_count == 0 {
-            return div().size_full().p_6().child("No changes to show.");
-        }
-
+        let content = self.content.clone();
+        let count = content.len();
+        let message = if let DiffContent::Message(message) = *content {
+            Some(message)
+        } else {
+            None
+        };
         div()
             .size_full()
             .flex()
@@ -63,61 +115,71 @@ impl Render for DiffView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .px_6()
-                    .py_4()
+                    .px_4()
+                    .py_2()
                     .bg(rgb(0x18202a))
                     .border_b_1()
                     .border_color(rgb(0x293443))
-                    .child(div().text_xl().child("viewport.toml"))
-                    .child(
-                        div()
-                            .mt_1()
-                            .text_sm()
-                            .text_color(rgb(0x9baec3))
-                            .child(format!(
-                                "Synthetic diff · {} rows",
-                                group_digits(self.row_count)
-                            )),
-                    ),
+                    .child(div().truncate().text_sm().child(self.title.clone()))
+                    .child(div().mt_1().text_sm().text_color(rgb(0x9baec3)).children(
+                        (count > 0).then(|| format!("Unified diff · {} rows", group_digits(count))),
+                    )),
             )
-            .child(
-                self.scroll
-                    .viewport("diff-viewport", "Unified diff", ROW_HEIGHT)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h_8()
-                            .flex_shrink_0()
-                            .pr(px(RAIL_WIDTH))
-                            .border_b_1()
-                            .border_color(rgb(0x293443))
-                            .text_xs()
-                            .text_color(rgb(0x9baec3))
-                            .child(gutter("Old"))
-                            .child(gutter("New"))
-                            .child(div().pl(px(MARKER_WIDTH)).child("Content")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .child(
-                                uniform_list("diff-lines", self.row_count, |range, _, _| {
-                                    range
-                                        .map(|index| render_line(synthetic_line(index)))
-                                        .collect()
-                                })
+            .children(message.map(|text| div().p_4().text_sm().child(text)))
+            .when(count > 0, |panel| {
+                panel.child(
+                    self.scroll
+                        .viewport("diff-viewport", "Unified diff", ROW_HEIGHT)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .h_8()
+                                .flex_shrink_0()
+                                .pr(px(RAIL_WIDTH))
+                                .border_b_1()
+                                .border_color(rgb(0x293443))
+                                .text_xs()
+                                .text_color(rgb(0x9baec3))
+                                .child(gutter("Old"))
+                                .child(gutter("New"))
+                                .child(div().pl(px(MARKER_WIDTH)).child("Content")),
+                        )
+                        .child(
+                            div()
+                                .flex()
                                 .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .track_scroll(&self.scroll.list),
-                            )
-                            .child(self.scroll.rail(ROW_HEIGHT)),
-                    ),
-            )
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(
+                                    uniform_list("diff-lines", count, move |range, _, _| {
+                                        range
+                                            .map(|index| {
+                                                let line = match &*content {
+                                                    DiffContent::Fixture(_) => {
+                                                        synthetic_line(index)
+                                                    }
+                                                    #[cfg(not(target_arch = "wasm32"))]
+                                                    DiffContent::Lines(lines) => {
+                                                        lines[index].clone()
+                                                    }
+                                                    DiffContent::Message(_) => {
+                                                        unreachable!("message has no rows")
+                                                    }
+                                                };
+                                                render_line(line)
+                                            })
+                                            .collect()
+                                    })
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .track_scroll(&self.scroll.list),
+                                )
+                                .child(self.scroll.rail(ROW_HEIGHT)),
+                        ),
+                )
+            })
     }
 }
 
@@ -166,5 +228,12 @@ fn render_line(line: DiffLine) -> Div {
                 .pl_2()
                 .child(marker),
         )
-        .child(div().flex_1().min_w_0().pr_3().truncate().child(line.text))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr_3()
+                .truncate()
+                .child(gpui::SharedString::from(line.text.into_owned())),
+        )
 }

@@ -58,6 +58,12 @@ The UI owns selection, focus and viewport state. Keep GPUI handles and pixel typ
 - **State machine.** Model a multi-step operation such as rebase with explicit states and transitions. Offer Continue only after a fresh Git read confirms the expected operation and resolved index. Exercise invalid transitions in unit tests.
 - **Composition.** Construct a repository session with its Git adapter and state at startup. Pass only the values a child view needs. Keep parsing and layout as pure functions so tests can call them directly.
 
+### Read-only explorer
+
+The workspace places the history, reference list, and commit inspection views according to available space. It keeps its selection and scroll state in GPUI entities. Native repository tabs retain their worktree snapshots in memory. Windows stores only pane sizes and visibility in its local layout settings.
+
+The Git adapter reads reference groups, a bounded history prefix, commit metadata, and file-level patches using full object IDs and literal Git paths. The inspection view requests commit details and changed files on selection. It serializes these reads and discards responses from superseded selections or repository activations. The single-threaded WASM entry point supplies synthetic records to the same views.
+
 ## Example — switch repositories during a slow read
 
 1. The user opens repository A. The application creates a session, assigns a request ID, and asks a background task to load the first history page. The UI can already display a loading state.

@@ -1,25 +1,26 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::{
-    domain::LocalBranch,
+    domain::References,
     git::{
         HistoryPage, MetadataError, OpenError, Repository, open_repository, read_history,
-        read_local_branches,
+        read_references,
     },
-    graph::{Author, Commit, History},
+    graph::{Author, Commit, History, LayoutError},
 };
 
 pub(crate) struct LocalHistory {
-    pub(crate) graph: History,
+    pub(crate) graph: Arc<History>,
     pub(crate) truncated: bool,
 }
 
 pub(crate) struct RepositoryContents {
     pub(crate) history: Result<LocalHistory, MetadataError>,
-    pub(crate) branches: Result<Vec<LocalBranch>, MetadataError>,
+    pub(crate) references: Result<References, MetadataError>,
 }
 
 pub(crate) fn load_repository(
@@ -27,11 +28,17 @@ pub(crate) fn load_repository(
 ) -> Result<(Repository, RepositoryContents), OpenError> {
     let repository = open_repository(folder)?;
     let history = read_history(&repository).and_then(layout_page);
-    let branches = read_local_branches(&repository);
-    Ok((repository, RepositoryContents { history, branches }))
+    let references = read_references(&repository);
+    Ok((
+        repository,
+        RepositoryContents {
+            history,
+            references,
+        },
+    ))
 }
 
-fn layout_page(page: HistoryPage) -> Result<LocalHistory, MetadataError> {
+pub(crate) fn layout_page(page: HistoryPage) -> Result<LocalHistory, MetadataError> {
     // Keep topology IDs separate from the abbreviated hashes displayed in the UI.
     let mut ids = HashMap::new();
     let mut id_for = |oid: &str| {
@@ -67,13 +74,16 @@ fn layout_page(page: HistoryPage) -> Result<LocalHistory, MetadataError> {
                     initials: initials.into(),
                 },
                 subject: record.subject.into(),
-                short_id: Some(record.id[..12].to_owned()),
+                oid: Some(record.id),
             }
         })
         .collect();
-    let graph = History::layout(commits).map_err(|_| MetadataError::InvalidMetadata)?;
+    let graph = History::layout(commits).map_err(|err| match err {
+        LayoutError::SegmentLimit => MetadataError::OutputLimit,
+        _ => MetadataError::InvalidMetadata,
+    })?;
     Ok(LocalHistory {
-        graph,
+        graph: Arc::new(graph),
         truncated: page.truncated,
     })
 }

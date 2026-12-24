@@ -1,8 +1,10 @@
-mod branches;
 mod history;
+mod inspection;
+mod references;
 
-pub(crate) use branches::read_local_branches;
-pub(crate) use history::{HistoryPage, read_history};
+pub(crate) use history::{HistoryPage, MAX_HISTORY_ROWS, PAGE_SIZE, read_history, read_history_at};
+pub(crate) use inspection::{read_changes, read_commit, read_file_history, read_patch};
+pub(crate) use references::read_references;
 
 use std::{
     env,
@@ -11,21 +13,21 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Repository {
     pub(crate) root: PathBuf,
     pub(crate) head: Head,
     pub(crate) revision: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Head {
     Branch(String),
     Unborn(String),
     Detached(String),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OpenError {
     GitMissing,
     FolderUnavailable,
@@ -34,7 +36,7 @@ pub(crate) enum OpenError {
     ReadFailed,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MetadataError {
     ReadFailed,
     OutputLimit,
