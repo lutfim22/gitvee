@@ -90,13 +90,15 @@ impl FixtureBar {
         }
 
         self.active = fixture;
+        let references = fixture.references();
         self.history.update(cx, |history, cx| {
             history.show_fixture(fixture.commit_count(), cx);
+            history.show_reference_labels(Some(&references), cx);
         });
         self.inspection
             .update(cx, |inspection, cx| inspection.reset(cx));
         self.branches
-            .update(cx, |branches, cx| branches.show(fixture.references(), cx));
+            .update(cx, |branches, cx| branches.show(references, cx));
         cx.notify();
     }
 }

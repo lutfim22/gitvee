@@ -155,7 +155,8 @@ impl RepositoryBar {
                         inspection.use_repository(active.root, cx)
                     });
                     bar.history.update(cx, |view, cx| {
-                        view.show_local(history, "HEAD".into(), false, cx)
+                        view.show_local(history, "HEAD".into(), false, cx);
+                        view.show_reference_labels(references.as_ref().ok(), cx);
                     });
                     bar.branches.update(cx, |view, cx| match references {
                         Ok(branches) => view.show(branches, cx),
