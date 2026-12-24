@@ -5,7 +5,7 @@ use std::{
 };
 
 use super::*;
-use crate::domain::LocalBranch;
+use crate::domain::{Reference, ReferenceKind};
 
 struct Fixture {
     root: PathBuf,
@@ -93,22 +93,30 @@ fn discovers_root_and_branch_from_a_nested_folder_without_changing_the_index_or_
         repo.canonicalize().unwrap()
     );
     assert_eq!(opened.head, Head::Branch("main".into()));
+    let refs = read_references(&opened).unwrap();
+    let actual = refs
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == ReferenceKind::Branch)
+        .map(|branch| (branch.name.as_str(), branch.is_current))
+        .collect::<Vec<_>>();
     assert_eq!(
-        read_local_branches(&opened).unwrap(),
+        actual,
         [
-            LocalBranch {
-                name: "docs/windows".into(),
-                is_current: false
-            },
-            LocalBranch {
-                name: "main".into(),
-                is_current: true
-            },
-            LocalBranch {
-                name: "topic/éclair".into(),
-                is_current: false
-            },
-        ],
+            ("docs/windows", false),
+            ("main", true),
+            ("topic/éclair", false)
+        ]
+    );
+    assert!(
+        refs.entries
+            .iter()
+            .any(|entry| entry.kind == ReferenceKind::Tag && entry.name == "docs/windows")
+    );
+    assert!(
+        refs.entries
+            .iter()
+            .any(|entry| entry.kind == ReferenceKind::Remote && entry.name == "origin/main")
     );
     assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
     assert_eq!(fs::read(file).unwrap(), work_file);
@@ -121,7 +129,7 @@ fn handles_empty_repositories_linked_worktrees_and_detached_head() {
     let repo = fixture.init();
     let opened = open_repository(&repo).unwrap();
     assert_eq!(opened.head, Head::Unborn("main".into()));
-    assert!(read_local_branches(&opened).unwrap().is_empty());
+    assert!(local_branches(&opened).is_empty());
 
     fixture.git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
     fixture.git(
@@ -135,7 +143,7 @@ fn handles_empty_repositories_linked_worktrees_and_detached_head() {
         linked.canonicalize().unwrap()
     );
     assert_eq!(opened.head, Head::Branch("topic/sub".into()));
-    let branches = read_local_branches(&opened).unwrap();
+    let branches = local_branches(&opened);
     let active = branches
         .iter()
         .filter(|branch| branch.is_current)
@@ -148,7 +156,7 @@ fn handles_empty_repositories_linked_worktrees_and_detached_head() {
     let expected = String::from_utf8(id.stdout[..12].to_owned()).unwrap();
     let opened = open_repository(&linked).unwrap();
     assert_eq!(opened.head, Head::Detached(expected));
-    let branches = read_local_branches(&opened).unwrap();
+    let branches = local_branches(&opened);
     assert_eq!(branches.len(), 2);
     assert!(branches.iter().all(|branch| !branch.is_current));
 }
@@ -246,5 +254,154 @@ fn reads_real_merge_topology_in_child_before_parent_order() {
     let rows = history.graph.rows_in(0..2);
     assert_eq!(rows[0].commit.subject, "Newer commit");
     assert_eq!(rows[1].commit.parents.len(), 2);
-    assert_eq!(rows[1].commit.short_id.as_deref(), Some(&merge.id[..12]));
+    assert_eq!(rows[1].commit.oid.as_deref(), Some(merge.id.as_str()));
+}
+
+fn local_branches(repository: &Repository) -> Vec<Reference> {
+    read_references(repository)
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter(|entry| entry.kind == ReferenceKind::Branch)
+        .collect()
+}
+
+#[test]
+fn inspects_root_and_renamed_files_without_changing_checkout() {
+    let fixture = Fixture::new();
+    let repo = fixture.init();
+    let path = ":[view].txt";
+    // A path beginning with ':' exercises literal pathspec handling on Unix.
+    let path = if cfg!(windows) { "[view].txt" } else { path };
+    fs::write(repo.join(path), "first\nsecond\n").unwrap();
+    fs::write(repo.join("snapshot.bin"), [0, 1, 2, 3]).unwrap();
+    fixture.git(&repo, &["add", "--all"]);
+    fixture.git(&repo, &["commit", "-m", "Root change"]);
+
+    let snapshot = open_repository(&repo).unwrap();
+    let root_id = snapshot.revision.as_deref().unwrap();
+    let detail = read_commit(&repo, root_id).unwrap();
+    assert_eq!(detail.message, "Root change");
+    assert!(detail.parents.is_empty());
+    let files = read_changes(&repo, root_id, None).unwrap();
+    let text = files
+        .iter()
+        .find(|file| file.path == path.as_bytes())
+        .unwrap();
+    let patch = read_patch(&repo, root_id, None, text).unwrap();
+    assert_eq!(patch[0].new, Some(1));
+    assert_eq!(patch[0].old, None);
+    assert_eq!(patch[0].text, "first");
+    let binary = files
+        .iter()
+        .find(|file| file.path == b"snapshot.bin")
+        .unwrap();
+    assert!(read_patch(&repo, root_id, None, binary).unwrap().is_empty());
+
+    fs::rename(repo.join(path), repo.join("renamed file.txt")).unwrap();
+    fixture.git(&repo, &["add", "--all"]);
+    fixture.git(&repo, &["commit", "-m", "Rename file"]);
+    let next = open_repository(&repo).unwrap();
+    let next_id = next.revision.as_deref().unwrap();
+    let files = read_changes(&repo, next_id, Some(root_id)).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].status, 'R');
+    assert_eq!(files[0].previous_path.as_deref(), Some(path.as_bytes()));
+    let index = fs::read(repo.join(".git/index")).unwrap();
+    let head = fs::read(repo.join(".git/HEAD")).unwrap();
+    let history = read_file_history(&repo, next_id, &files[0]).unwrap();
+    assert_eq!(history.entries.len(), 2);
+    assert_eq!(history.entries[1].id, root_id);
+    assert_eq!(history.entries[1].subject, "Root change");
+    assert!(
+        read_patch(&repo, next_id, Some(root_id), &files[0])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+    assert_eq!(fs::read(repo.join(".git/HEAD")).unwrap(), head);
+    assert_eq!(
+        fs::read_to_string(repo.join("renamed file.txt")).unwrap(),
+        "first\nsecond\n"
+    );
+}
+
+#[test]
+fn uses_the_selected_merge_parent_and_expands_the_same_history_prefix() {
+    let fixture = Fixture::new();
+    let repo = fixture.init();
+    fixture.git(&repo, &["commit", "--allow-empty", "-m", "Root"]);
+    fixture.git(&repo, &["switch", "-c", "topic"]);
+    fs::write(repo.join("topic.txt"), "topic\n").unwrap();
+    fixture.git(&repo, &["add", "--all"]);
+    fixture.git(&repo, &["commit", "-m", "Topic"]);
+    fixture.git(&repo, &["switch", "main"]);
+    fs::write(repo.join("main.txt"), "main\n").unwrap();
+    fixture.git(&repo, &["add", "--all"]);
+    fixture.git(&repo, &["commit", "-m", "Main"]);
+    fixture.git(&repo, &["merge", "--no-ff", "topic", "-m", "Merge"]);
+
+    let checkout = open_repository(&repo).unwrap();
+    let head = checkout.revision.as_deref().unwrap();
+    let detail = read_commit(&repo, head).unwrap();
+    assert_eq!(detail.parents.len(), 2);
+    for (parent, path) in detail
+        .parents
+        .iter()
+        .zip([b"topic.txt".as_slice(), b"main.txt".as_slice()])
+    {
+        let files = read_changes(&repo, head, Some(parent)).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(&files[0].path, path);
+    }
+
+    let prefix = read_history_at(&repo, Some(head), 2).unwrap();
+    let expanded = read_history_at(&repo, Some(head), 4).unwrap();
+    assert!(prefix.truncated);
+    assert!(!expanded.truncated);
+    assert_eq!(
+        prefix
+            .commits
+            .iter()
+            .map(|entry| &entry.id)
+            .collect::<Vec<_>>(),
+        expanded.commits[..2]
+            .iter()
+            .map(|entry| &entry.id)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn enumerates_stash_tips_and_linked_worktrees() {
+    let fixture = Fixture::new();
+    let repo = fixture.init();
+    fs::write(repo.join("tracked"), "first\n").unwrap();
+    fixture.git(&repo, &["add", "--all"]);
+    fixture.git(&repo, &["commit", "-m", "Root"]);
+    fs::write(repo.join("tracked"), "second\n").unwrap();
+    fixture.git(&repo, &["stash", "push", "-m", "Example note"]);
+    fixture.git(
+        &repo,
+        &["worktree", "add", "-b", "linked", "../linked tree"],
+    );
+    let references = read_references(&open_repository(&repo).unwrap()).unwrap();
+    assert!(references.unavailable.is_empty());
+    assert!(
+        references
+            .entries
+            .iter()
+            .any(|entry| entry.kind == ReferenceKind::Stash
+                && entry.name.contains("Example note")
+                && entry.tip.is_some())
+    );
+    assert!(
+        references
+            .entries
+            .iter()
+            .any(|entry| entry.kind == ReferenceKind::Worktree
+                && entry.name == "linked tree"
+                && !entry.is_current
+                && entry.tip.is_some())
+    );
 }

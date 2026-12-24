@@ -1,6 +1,6 @@
 # GitVee web preview
 
-The browser preview runs the shared GPUI workspace, history graph, diff view and local branch panel with synthetic fixtures. **Merge demo** shows 128 commits, 200 diff rows and seven local branches. **Empty demo** shows the empty history, diff and branch states. Selecting a different fixture resets the scroll positions. Switching between the History and Diff tabs retains their individual positions.
+The browser preview runs the shared GPUI repository explorer. **Merge demo** includes 128 synthetic commits, selectable reference tips, changed files and a sample unified diff. **Empty demo** exercises empty history and reference groups. The layout adapts to the available browser size and keeps commit selection and scroll context across view changes.
 
 The web entry point uses GPUI's single-threaded browser backend. The browser target uses a read-only fixture selector and excludes native Git processes and file dialogs. The Windows application continues to use its native GPUI backend and the Windows workflow supplies the release executable.
 
@@ -28,11 +28,12 @@ Use the preview URL in Android Chrome and follow the browser checklist below. Ve
 
 ## Review in a browser
 
-1. Open **Merge demo** in **History** and check that the branches, merge dots and commit text are visible.
-2. Swipe the history to scroll. After any fling stops, tap **Back to top** and verify the first commit reappears.
-3. Tap **Diff** and check that additions and removals are visible. Scroll and switch tabs to check that they retain independent positions.
-4. Tap **Branches**. Check that `main` is marked **Current**. Swipe within the panel to reveal `test/large-repository`. Tap **Branches** again to close the panel.
-5. Reopen **Branches**, then select **Empty demo**. Check for **No local branches**. History should show no commits and Diff should show no changes. Select **Merge demo** again and confirm the populated views start at the top.
-6. Repeat in portrait and landscape on Android. Record the device, browser version, and any GPU, layout or input problems.
+1. Compare the build label with the pull request head. Open **Merge demo** in Android Chrome. In portrait, swipe the history and check the curves, merge junctions, and circular author initials.
+2. Open **Refs**. Check that `main` is marked **Current**. Expand **Tags** and tap `v0.1.0` to reveal its commit. Try **Back** from the reference view and scroll the graph again.
+3. Tap a commit and select `src/viewport.toml` from its changed files. Scroll the diff and open **File history**. Use **Back to diff**, **Back to files**, and **Back**. The selected commit should still be highlighted and the graph should return to its previous scroll position.
+4. Rotate to landscape while a commit or diff is open. Selection and the destination should carry over. On a wide screen, resize or collapse the side panes and try the split diff's **Expand** and **Restore**.
+5. Switch to **Empty demo** and confirm there are no commits or local branches. Switch back to **Merge demo** to return to the sample graph.
+
+The reference name filter accepts hardware keyboard input. The group list and its references can be explored by touch.
 
 The browser check covers the shared views and fixture behavior. Use the [Windows checklist](WINDOWS_SPIKE.md) separately for platform behavior and the [Windows benchmark protocol](WINDOWS_BENCHMARK.md) for native performance.

@@ -1,4 +1,4 @@
-//! Deterministic line data for the Phase 0 diff viewport.
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Change {
@@ -7,12 +7,12 @@ pub(crate) enum Change {
     Added,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DiffLine {
     pub(crate) old: Option<usize>,
     pub(crate) new: Option<usize>,
     pub(crate) change: Change,
-    pub(crate) text: &'static str,
+    pub(crate) text: Cow<'static, str>,
 }
 
 const BLOCK: [(Change, &str); 10] = [
@@ -51,7 +51,7 @@ pub(crate) fn synthetic_line(index: usize) -> DiffLine {
         old,
         new,
         change,
-        text,
+        text: text.into(),
     }
 }
 

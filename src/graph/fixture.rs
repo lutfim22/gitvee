@@ -74,7 +74,7 @@ pub(crate) fn synthetic_commits(count: usize) -> Vec<Commit> {
                 parents,
                 author: AUTHORS[row % AUTHORS.len()].clone(),
                 subject: Cow::Borrowed(subject),
-                short_id: None,
+                oid: None,
             }
         })
         .collect()

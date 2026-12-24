@@ -5,6 +5,7 @@ mod domain;
 mod editor;
 mod git;
 mod graph;
+mod settings;
 mod ui;
 
 use gpui::{

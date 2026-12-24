@@ -1,32 +1,86 @@
 use std::path::PathBuf;
 
 use gpui::{
-    Context, Div, Entity, IntoElement, PathPromptOptions, Render, Role, Window, div, prelude::*,
-    rgb,
+    Context, Div, Entity, IntoElement, PathPromptOptions, Render, Window, div, prelude::*, px, rgb,
 };
 
 use crate::{
-    application::{RepositoryContents, RepositorySession, load_repository},
-    git::{Head, OpenError},
+    application::{RepositoryContents, RepositorySession, layout_page, load_repository},
+    domain::Reference,
+    git::{Head, MAX_HISTORY_ROWS, OpenError, PAGE_SIZE, Repository, read_history_at},
 };
 
-use super::{branches::BranchesView, history::HistoryView};
+use super::{
+    branches::{BranchesView, ReferenceState},
+    control,
+    history::{HistoryState, HistoryView, MoreHistory},
+    inspection::{Inspection, InspectionState},
+};
+
+const OPEN_TAB_LIMIT: usize = 8;
+
+#[derive(Clone)]
+struct HistoryScope {
+    label: String,
+    tip: Option<String>,
+    limit: usize,
+}
+
+impl HistoryScope {
+    fn checkout(repository: &Repository) -> Self {
+        Self {
+            label: "HEAD".into(),
+            tip: repository.revision.clone(),
+            limit: PAGE_SIZE,
+        }
+    }
+}
+
+struct WorkspaceTab {
+    repository: Repository,
+    scope: HistoryScope,
+    history: HistoryState,
+    references: ReferenceState,
+    inspection: InspectionState,
+}
+
 pub(super) struct RepositoryBar {
     history: Entity<HistoryView>,
     branches: Entity<BranchesView>,
     session: RepositorySession,
+    inspection: Entity<Inspection>,
     picker_open: bool,
     picker_failed: bool,
+    inactive: Vec<WorkspaceTab>,
+    scope: Option<HistoryScope>,
+    reference: Option<Reference>,
+    scope_pending: bool,
+    scope_failed: bool,
+    scope_request: usize,
 }
 
 impl RepositoryBar {
-    pub(super) fn new(history: Entity<HistoryView>, branches: Entity<BranchesView>) -> Self {
+    pub(super) fn new(
+        history: Entity<HistoryView>,
+        branches: Entity<BranchesView>,
+        inspection: Entity<Inspection>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.subscribe(&history, |bar, _, _: &MoreHistory, cx| bar.more(cx))
+            .detach();
         Self {
             history,
             branches,
+            inspection,
             session: RepositorySession::default(),
             picker_open: false,
             picker_failed: false,
+            inactive: Vec::new(),
+            scope: None,
+            reference: None,
+            scope_pending: false,
+            scope_failed: false,
+            scope_request: 0,
         }
     }
 
@@ -75,15 +129,159 @@ impl RepositoryBar {
                 Err(error) => (Err(error), None),
             };
             let _ = bar.update(cx, |bar, cx| {
+                let previous = bar.session.active.clone();
                 if let Some(folder) = bar.session.complete_open(metadata) {
                     bar.read_folder(folder, cx);
-                } else if let Some(RepositoryContents { history, branches }) = contents {
-                    bar.history
-                        .update(cx, |view, cx| view.show_local(history, cx));
-                    bar.branches.update(cx, |view, cx| match branches {
+                } else if let Some(RepositoryContents {
+                    history,
+                    references,
+                }) = contents
+                {
+                    let active = bar
+                        .session
+                        .active
+                        .clone()
+                        .expect("completed open has a repository");
+                    bar.inactive
+                        .retain(|tab| tab.repository.root != active.root);
+                    if let Some(previous) = previous
+                        && previous.root != active.root
+                    {
+                        bar.remember(previous, cx);
+                    }
+                    bar.reset_scope();
+                    bar.scope = Some(HistoryScope::checkout(&active));
+                    bar.inspection.update(cx, |inspection, cx| {
+                        inspection.use_repository(active.root, cx)
+                    });
+                    bar.history.update(cx, |view, cx| {
+                        view.show_local(history, "HEAD".into(), false, cx)
+                    });
+                    bar.branches.update(cx, |view, cx| match references {
                         Ok(branches) => view.show(branches, cx),
                         Err(error) => view.show_error(error, cx),
                     });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remember(&mut self, repository: Repository, cx: &Context<Self>) {
+        self.inactive.push(WorkspaceTab {
+            scope: self
+                .scope
+                .clone()
+                .unwrap_or_else(|| HistoryScope::checkout(&repository)),
+            history: self.history.read(cx).snapshot(),
+            references: self.branches.read(cx).snapshot(),
+            inspection: self.inspection.read(cx).snapshot(cx),
+            repository,
+        });
+    }
+
+    fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.session.is_opening() || index >= self.inactive.len() {
+            return;
+        }
+        let tab = self.inactive.remove(index);
+        if let Some(active) = self.session.active.take() {
+            self.remember(active, cx);
+        }
+        self.reset_scope();
+        self.session.error = None;
+        self.scope = Some(tab.scope);
+        self.inspection.update(cx, |view, cx| {
+            view.restore(tab.repository.root.clone(), tab.inspection, cx)
+        });
+        self.history
+            .update(cx, |view, cx| view.restore(tab.history, cx));
+        self.branches
+            .update(cx, |view, cx| view.restore(tab.references, cx));
+        self.session.active = Some(tab.repository);
+        cx.notify();
+    }
+
+    fn reset_scope(&mut self) {
+        self.scope_request = self.scope_request.wrapping_add(1);
+        self.scope_pending = false;
+        self.scope_failed = false;
+        self.reference = None;
+    }
+
+    pub(super) fn reference(
+        &mut self,
+        reference: &Reference,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.reference = (!visible).then(|| reference.clone());
+        self.scope_failed = false;
+        cx.notify();
+    }
+
+    fn more(&mut self, cx: &mut Context<Self>) {
+        let Some(mut scope) = self.scope.clone() else {
+            return;
+        };
+        if scope.limit >= MAX_HISTORY_ROWS {
+            return;
+        }
+        scope.limit = (scope.limit + PAGE_SIZE).min(MAX_HISTORY_ROWS);
+        self.load_scope(scope, true, cx);
+    }
+
+    fn load_scope(&mut self, scope: HistoryScope, keep_position: bool, cx: &mut Context<Self>) {
+        let Some(active) = self.session.active.as_ref() else {
+            return;
+        };
+        if self.scope_pending {
+            return;
+        }
+        let root = active.root.clone();
+        self.scope_request = self.scope_request.wrapping_add(1);
+        let request = self.scope_request;
+        self.scope_pending = true;
+        self.scope_failed = false;
+        self.history
+            .update(cx, |history, cx| history.set_paging(true, cx));
+        cx.notify();
+        let tip = scope.tip.clone();
+        let limit = scope.limit;
+        let read = cx.background_executor().spawn(async move {
+            read_history_at(&root, tip.as_deref(), limit).and_then(layout_page)
+        });
+        cx.spawn(async move |bar, cx| {
+            let result = read.await;
+            let _ = bar.update(cx, |bar, cx| {
+                if request != bar.scope_request {
+                    return;
+                }
+                bar.scope_pending = false;
+                match result {
+                    Ok(history) => {
+                        if !keep_position {
+                            bar.inspection
+                                .update(cx, |inspection, cx| inspection.reset(cx));
+                        }
+                        bar.history.update(cx, |view, cx| {
+                            view.show_local(Ok(history), scope.label.clone(), keep_position, cx);
+                            if !keep_position
+                                && scope.label != "HEAD"
+                                && let Some(tip) = &scope.tip
+                            {
+                                view.reveal(tip, cx);
+                            }
+                        });
+                        bar.reference = None;
+                        bar.scope = Some(scope);
+                    }
+                    Err(_) => {
+                        bar.scope_failed = true;
+                        bar.history
+                            .update(cx, |history, cx| history.set_paging(false, cx));
+                    }
                 }
                 cx.notify();
             });
@@ -127,22 +325,30 @@ impl Render for RepositoryBar {
                     .items_center()
                     .gap_3()
                     .child(
-                        div()
-                            .id("open-repository")
-                            .role(Role::Button)
-                            .tab_stop(true)
-                            .cursor_pointer()
+                        control("open-repository", "Open Repository")
                             .flex_shrink_0()
-                            .rounded_sm()
-                            .px_3()
-                            .py_1()
-                            .bg(rgb(0x263750))
-                            .hover(|style| style.bg(rgb(0x31435a)))
-                            .focus_visible(|style| style.bg(rgb(0x31435a)))
-                            .on_click(cx.listener(|bar, _, _, cx| bar.pick_folder(cx)))
-                            .child("Open Repository"),
+                            .on_click(cx.listener(|bar, _, _, cx| {
+                                if bar.inactive.len() + 1 >= OPEN_TAB_LIMIT {
+                                    cx.notify();
+                                } else {
+                                    bar.pick_folder(cx);
+                                }
+                            })),
                     )
                     .children(self.repository_label()),
+            )
+            .when(self.session.active.is_some(), |bar| {
+                bar.child(self.tabs(cx))
+            })
+            .when(
+                self.scope_pending
+                    || self.scope_failed
+                    || self.reference.is_some()
+                    || self
+                        .scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.label != "HEAD"),
+                |bar| bar.child(self.scope_controls(cx)),
             )
             .children(
                 self.feedback()
@@ -152,6 +358,106 @@ impl Render for RepositoryBar {
 }
 
 impl RepositoryBar {
+    fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut repositories: Vec<_> = self
+            .inactive
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| (Some(index), &tab.repository))
+            .collect();
+        if let Some(repository) = &self.session.active {
+            repositories.push((None, repository));
+        }
+        repositories.sort_by(|(_, left), (_, right)| left.root.cmp(&right.root));
+        div()
+            .id("repository-tabs")
+            .flex()
+            .items_center()
+            .overflow_x_scroll()
+            .gap_2()
+            .children(repositories.into_iter().map(|(index, repository)| {
+                let label = repository
+                    .root
+                    .file_name()
+                    .unwrap_or(repository.root.as_os_str())
+                    .to_string_lossy();
+                let id = index.unwrap_or(OPEN_TAB_LIMIT);
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(
+                        control(("repository-tab", id), label.into_owned())
+                            .max_w(px(185.))
+                            .aria_label(repository.root.display().to_string())
+                            .aria_selected(index.is_none())
+                            .when(index.is_none(), |tab| tab.bg(rgb(0x263e58)))
+                            .on_click(cx.listener(move |bar, _, _, cx| {
+                                if let Some(index) = index {
+                                    bar.activate_tab(index, cx);
+                                }
+                            })),
+                    )
+                    .children(index.map(|index| {
+                        control(("close-repository-tab", index), "×")
+                            .aria_label("Close repository tab")
+                            .on_click(cx.listener(move |bar, _, _, cx| {
+                                if !bar.session.is_opening() && index < bar.inactive.len() {
+                                    bar.inactive.remove(index);
+                                    cx.notify();
+                                }
+                            }))
+                    }))
+            }))
+            .when(self.inactive.len() + 1 >= OPEN_TAB_LIMIT, |tabs| {
+                tabs.child("Close a tab to open another repository.")
+            })
+    }
+
+    fn scope_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(self.scope_pending, |bar| bar.child("Reading history…"))
+            .when(self.scope_failed, |bar| {
+                bar.child("Could not load more history for this revision.")
+            })
+            .children(self.reference.as_ref().map(|reference| {
+                let scope = HistoryScope {
+                    label: reference.name.clone(),
+                    tip: reference.tip.clone(),
+                    limit: PAGE_SIZE,
+                };
+                control(
+                    "view-reference-history",
+                    format!("View {} history", reference.name),
+                )
+                .on_click(
+                    cx.listener(move |bar, _, _, cx| bar.load_scope(scope.clone(), false, cx)),
+                )
+            }))
+            .when(
+                self.scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.label != "HEAD"),
+                |bar| {
+                    bar.child(
+                        control("view-head-history", "Back to HEAD").on_click(cx.listener(
+                            |bar, _, _, cx| {
+                                if let Some(scope) =
+                                    bar.session.active.as_ref().map(HistoryScope::checkout)
+                                {
+                                    bar.load_scope(scope, false, cx);
+                                }
+                            },
+                        )),
+                    )
+                },
+            )
+    }
+
     fn repository_label(&self) -> Option<Div> {
         let repository = self.session.active.as_ref()?;
         let head = match &repository.head {
