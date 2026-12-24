@@ -106,3 +106,13 @@ For writes, coordinate mutations that share a Git directory while tracking each 
 | Performance | Record release builds, hardware, fixtures, repeats and raw samples using the benchmark protocol. A single Task Manager reading is an observation. |
 
 For the next spike, separate the synthetic data, pure lane layout and GPUI drawing as each appears. Keep the synthetic input contract small enough to exercise a merge, missing parent and long history without opening a real repository. The [AI development guide](AI_DEVELOPMENT.md) shows how to use these expectations in a repeatable review.
+
+## Daily Git operations
+
+The working tree opens on demand. The shared operation model owns action availability and the confirmation text. The native adapter reads NUL-delimited status and compares HEAD, checkout, staged object IDs, paths, and operation state against the snapshot before executing a typed request. A process-wide mutex serializes GitVee writes across linked worktrees. External Git clients still use Git's own locks. The view reads status again after both success and failure and reloads explorer data when returning to history after a write attempt.
+
+File staging uses literal paths and excludes directory-wide changes. Staged and unstaged versions of the same path have independent rows and comparisons. Reads are bounded to 1 MiB. The UI pages status entries and reuses the virtualized diff view. A busy operation has one owner until Git exits. Local writes inherit Git identity, hooks, filters and signing configuration. Use write actions only in trusted repositories. Remote operations run only on confirmation, use configured remotes and preserve credential helpers. Pull requires a fast-forward. Pull and push use the configured upstream branch on its remote, or the checkout name on another remote. The confirmation shows the destination.
+
+Single-commit cherry-pick, revert and merge use Git's own recovery state. Resolve conflicts and stage the result in an external tool, then refresh before continuing. Abort requires explicit confirmation. Rebase, bisect and sequencer operations started elsewhere stay under that tool's control.
+
+The browser uses a separate in-memory practice checkout and the same Changes controls. Reload the page to reset it. The graph's read-only fixture snapshots remain available for layout review.
