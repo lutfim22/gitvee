@@ -5,6 +5,7 @@ use std::{
 };
 
 use super::*;
+use crate::domain::LocalBranch;
 
 struct Fixture {
     root: PathBuf,
@@ -76,9 +77,14 @@ fn discovers_root_and_branch_from_a_nested_folder_without_changing_the_index_or_
     fs::write(&file, "staged content\n").unwrap();
     fixture.git(&repo, &["add", "--all"]);
     fixture.git(&repo, &["commit", "-m", "initial"]);
+    fixture.git(&repo, &["branch", "topic/éclair"]);
+    fixture.git(&repo, &["branch", "docs/windows"]);
+    fixture.git(&repo, &["tag", "docs/windows"]);
+    fixture.git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     fs::write(&file, "modified working copy\n").unwrap();
     let index = fs::read(repo.join(".git/index")).unwrap();
     let work_file = fs::read(&file).unwrap();
+    let head = fs::read(repo.join(".git/HEAD")).unwrap();
 
     let opened = open_repository(&nested).unwrap();
 
@@ -87,18 +93,35 @@ fn discovers_root_and_branch_from_a_nested_folder_without_changing_the_index_or_
         repo.canonicalize().unwrap()
     );
     assert_eq!(opened.head, Head::Branch("main".into()));
+    assert_eq!(
+        read_local_branches(&opened).unwrap(),
+        [
+            LocalBranch {
+                name: "docs/windows".into(),
+                is_current: false
+            },
+            LocalBranch {
+                name: "main".into(),
+                is_current: true
+            },
+            LocalBranch {
+                name: "topic/éclair".into(),
+                is_current: false
+            },
+        ],
+    );
     assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
     assert_eq!(fs::read(file).unwrap(), work_file);
+    assert_eq!(fs::read(repo.join(".git/HEAD")).unwrap(), head);
 }
 
 #[test]
 fn handles_empty_repositories_linked_worktrees_and_detached_head() {
     let fixture = Fixture::new();
     let repo = fixture.init();
-    assert_eq!(
-        open_repository(&repo).unwrap().head,
-        Head::Unborn("main".into())
-    );
+    let opened = open_repository(&repo).unwrap();
+    assert_eq!(opened.head, Head::Unborn("main".into()));
+    assert!(read_local_branches(&opened).unwrap().is_empty());
 
     fixture.git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
     fixture.git(
@@ -112,14 +135,22 @@ fn handles_empty_repositories_linked_worktrees_and_detached_head() {
         linked.canonicalize().unwrap()
     );
     assert_eq!(opened.head, Head::Branch("topic/sub".into()));
+    let branches = read_local_branches(&opened).unwrap();
+    let active = branches
+        .iter()
+        .filter(|branch| branch.is_current)
+        .map(|branch| branch.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(active, ["topic/sub"]);
 
     fixture.git(&linked, &["checkout", "--detach", "HEAD"]);
     let id = run(&fixture.git, &repo, &["rev-parse", "HEAD"]).unwrap();
     let expected = String::from_utf8(id.stdout[..12].to_owned()).unwrap();
-    assert_eq!(
-        open_repository(&linked).unwrap().head,
-        Head::Detached(expected)
-    );
+    let opened = open_repository(&linked).unwrap();
+    assert_eq!(opened.head, Head::Detached(expected));
+    let branches = read_local_branches(&opened).unwrap();
+    assert_eq!(branches.len(), 2);
+    assert!(branches.iter().all(|branch| !branch.is_current));
 }
 
 #[test]
