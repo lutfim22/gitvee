@@ -1,6 +1,4 @@
-use std::{io::Read, process::Stdio};
-
-use super::{Repository, command, find_git, parse_id};
+use super::{MetadataError, Repository, command, find_git, parse_id, read_metadata};
 
 const PAGE_SIZE: usize = 500;
 const MAX_PARENTS: usize = 1024;
@@ -20,77 +18,49 @@ pub(crate) struct HistoryCommit {
     pub(crate) subject: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum HistoryError {
-    ReadFailed,
-    OutputLimit,
-    InvalidMetadata,
-}
-
-pub(crate) fn read_history(repository: &Repository) -> Result<HistoryPage, HistoryError> {
+pub(crate) fn read_history(repository: &Repository) -> Result<HistoryPage, MetadataError> {
     let Some(revision) = &repository.revision else {
         return Ok(HistoryPage {
             commits: Vec::new(),
             truncated: false,
         });
     };
-    let git = find_git().ok_or(HistoryError::ReadFailed)?;
-    let mut child = command(&git, &repository.root)
-        .args([
-            "log",
-            "--no-show-signature",
-            "--no-notes",
-            "--no-decorate",
-            "--no-patch",
-            "--no-color",
-            "--topo-order",
-            "--encoding=UTF-8",
-            "--format=%H%x00%P%x00%an%x00%s",
-            "-z",
-        ])
-        .arg(format!("--max-count={}", PAGE_SIZE + 1))
-        .arg(revision)
-        .arg("--")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| HistoryError::ReadFailed)?;
-
-    let mut output = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .expect("history stdout is piped")
-        .take(MAX_OUTPUT_BYTES + 1)
-        .read_to_end(&mut output);
-    let too_large = output.len() as u64 > MAX_OUTPUT_BYTES;
-    if too_large || read.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|_| HistoryError::ReadFailed)?;
-    if too_large {
-        return Err(HistoryError::OutputLimit);
-    }
-    if read.is_err() || !status.success() {
-        return Err(HistoryError::ReadFailed);
-    }
+    let git = find_git().ok_or(MetadataError::ReadFailed)?;
+    let output = read_metadata(
+        command(&git, &repository.root)
+            .args([
+                "log",
+                "--no-show-signature",
+                "--no-notes",
+                "--no-decorate",
+                "--no-patch",
+                "--no-color",
+                "--topo-order",
+                "--encoding=UTF-8",
+                "--format=%H%x00%P%x00%an%x00%s",
+                "-z",
+            ])
+            .arg(format!("--max-count={}", PAGE_SIZE + 1))
+            .arg(revision)
+            .arg("--"),
+        MAX_OUTPUT_BYTES,
+    )?;
 
     parse_page(&output, PAGE_SIZE)
 }
 
-fn parse_page(output: &[u8], limit: usize) -> Result<HistoryPage, HistoryError> {
+fn parse_page(output: &[u8], limit: usize) -> Result<HistoryPage, MetadataError> {
     let mut commits = Vec::new();
     if !output.is_empty() {
         let fields = output
             .strip_suffix(b"\0")
-            .ok_or(HistoryError::InvalidMetadata)?;
+            .ok_or(MetadataError::InvalidMetadata)?;
         let mut fields = fields.split(|&byte| byte == 0);
         while let Some(id) = fields.next() {
-            let parents = fields.next().ok_or(HistoryError::InvalidMetadata)?;
-            let author = fields.next().ok_or(HistoryError::InvalidMetadata)?;
-            let subject = fields.next().ok_or(HistoryError::InvalidMetadata)?;
-            let id = parse_id(id).ok_or(HistoryError::InvalidMetadata)?;
+            let parents = fields.next().ok_or(MetadataError::InvalidMetadata)?;
+            let author = fields.next().ok_or(MetadataError::InvalidMetadata)?;
+            let subject = fields.next().ok_or(MetadataError::InvalidMetadata)?;
+            let id = parse_id(id).ok_or(MetadataError::InvalidMetadata)?;
             let parents = parents
                 .split(|&byte| byte == b' ')
                 .filter(|parent| !parent.is_empty())
@@ -99,11 +69,11 @@ fn parse_page(output: &[u8], limit: usize) -> Result<HistoryPage, HistoryError> 
                     parse_id(parent)
                         .filter(|parent| parent.len() == id.len())
                         .map(str::to_owned)
-                        .ok_or(HistoryError::InvalidMetadata)
+                        .ok_or(MetadataError::InvalidMetadata)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             if parents.len() > MAX_PARENTS {
-                return Err(HistoryError::OutputLimit);
+                return Err(MetadataError::OutputLimit);
             }
             commits.push(HistoryCommit {
                 id: id.to_owned(),
@@ -141,7 +111,7 @@ mod tests {
     fn rejects_incomplete_records() {
         assert!(matches!(
             parse_page(b"incomplete\0record\0", 1),
-            Err(HistoryError::InvalidMetadata)
+            Err(MetadataError::InvalidMetadata)
         ));
     }
 }

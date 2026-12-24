@@ -4,7 +4,11 @@ use std::{
 };
 
 use crate::{
-    git::{HistoryError, HistoryPage, OpenError, Repository, open_repository, read_history},
+    domain::LocalBranch,
+    git::{
+        HistoryPage, MetadataError, OpenError, Repository, open_repository, read_history,
+        read_local_branches,
+    },
     graph::{Author, Commit, History},
 };
 
@@ -13,15 +17,21 @@ pub(crate) struct LocalHistory {
     pub(crate) truncated: bool,
 }
 
-pub(crate) fn open_with_history(
-    folder: &Path,
-) -> Result<(Repository, Result<LocalHistory, HistoryError>), OpenError> {
-    let repository = open_repository(folder)?;
-    let history = read_history(&repository).and_then(layout_page);
-    Ok((repository, history))
+pub(crate) struct RepositoryContents {
+    pub(crate) history: Result<LocalHistory, MetadataError>,
+    pub(crate) branches: Result<Vec<LocalBranch>, MetadataError>,
 }
 
-fn layout_page(page: HistoryPage) -> Result<LocalHistory, HistoryError> {
+pub(crate) fn load_repository(
+    folder: &Path,
+) -> Result<(Repository, RepositoryContents), OpenError> {
+    let repository = open_repository(folder)?;
+    let history = read_history(&repository).and_then(layout_page);
+    let branches = read_local_branches(&repository);
+    Ok((repository, RepositoryContents { history, branches }))
+}
+
+fn layout_page(page: HistoryPage) -> Result<LocalHistory, MetadataError> {
     // Keep topology IDs separate from the abbreviated hashes displayed in the UI.
     let mut ids = HashMap::new();
     let mut id_for = |oid: &str| {
@@ -61,7 +71,7 @@ fn layout_page(page: HistoryPage) -> Result<LocalHistory, HistoryError> {
             }
         })
         .collect();
-    let graph = History::layout(commits).map_err(|_| HistoryError::InvalidMetadata)?;
+    let graph = History::layout(commits).map_err(|_| MetadataError::InvalidMetadata)?;
     Ok(LocalHistory {
         graph,
         truncated: page.truncated,

@@ -1,9 +1,12 @@
+mod branches;
 mod history;
 
-pub(crate) use history::{HistoryError, HistoryPage, read_history};
+pub(crate) use branches::read_local_branches;
+pub(crate) use history::{HistoryPage, read_history};
 
 use std::{
-    env, io,
+    env,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -29,6 +32,13 @@ pub(crate) enum OpenError {
     NotWorkingTree,
     UntrustedOwnership,
     ReadFailed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MetadataError {
+    ReadFailed,
+    OutputLimit,
+    InvalidMetadata,
 }
 
 #[cfg(windows)]
@@ -144,6 +154,36 @@ fn command(git: &Path, folder: &Path) -> Command {
     }
 
     command
+}
+
+fn read_metadata(command: &mut Command, limit: u64) -> Result<Vec<u8>, MetadataError> {
+    let mut child = command
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| MetadataError::ReadFailed)?;
+
+    let mut output = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .expect("metadata stdout is piped")
+        .take(limit + 1)
+        .read_to_end(&mut output);
+    let too_large = output.len() as u64 > limit;
+    if too_large || read.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|_| MetadataError::ReadFailed)?;
+    if too_large {
+        return Err(MetadataError::OutputLimit);
+    }
+    if read.is_err() || !status.success() {
+        return Err(MetadataError::ReadFailed);
+    }
+
+    Ok(output)
 }
 
 fn parse_id(bytes: &[u8]) -> Option<&str> {

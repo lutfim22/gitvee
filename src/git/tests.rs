@@ -209,8 +209,8 @@ fn reads_real_merge_topology_in_child_before_parent_order() {
         .collect();
     assert_eq!(parent_subjects, ["Main change", "Topic change"]);
 
-    let (_, history) = crate::application::open_with_history(&repo).unwrap();
-    let history = history.unwrap();
+    let (_, contents) = crate::application::load_repository(&repo).unwrap();
+    let history = contents.history.unwrap();
     assert_eq!(history.graph.len(), 5);
     let rows = history.graph.rows_in(0..2);
     assert_eq!(rows[0].commit.subject, "Newer commit");

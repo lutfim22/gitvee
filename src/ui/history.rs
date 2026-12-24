@@ -8,7 +8,7 @@ use gpui::{
 use crate::graph::{History, Row, Segment, synthetic_commits};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{application::LocalHistory, git::HistoryError};
+use crate::{application::LocalHistory, git::MetadataError};
 
 use super::{
     MONOSPACE_FONT, group_digits,
@@ -64,14 +64,14 @@ impl HistoryView {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn show_local(
         &mut self,
-        result: Result<LocalHistory, HistoryError>,
+        result: Result<LocalHistory, MetadataError>,
         cx: &mut Context<Self>,
     ) {
         self.local = true;
         self.truncated = result.as_ref().is_ok_and(|history| history.truncated);
         self.history = Some(result.map(|history| Rc::new(history.graph)).map_err(
             |error| match error {
-                HistoryError::OutputLimit => "Git history exceeds the preview size limit.",
+                MetadataError::OutputLimit => "Git history exceeds the preview size limit.",
                 _ => "Could not read commit history. Reopen the repository to try again.",
             },
         ));
