@@ -1,13 +1,26 @@
 mod diff;
+#[cfg(target_arch = "wasm32")]
+mod fixture_repository;
 mod history;
+#[cfg(not(target_arch = "wasm32"))]
 mod repository;
 mod viewport_scroll;
 
-use gpui::{Context, Entity, Focusable, IntoElement, Render, Role, Window, div, prelude::*, rgb};
+use gpui::{
+    Context, Entity, Focusable, IntoElement, Render, Role, Window, div, prelude::*, px, rgb,
+};
 
 use diff::DiffView;
+#[cfg(target_arch = "wasm32")]
+use fixture_repository::{FixtureBar as RepositoryBar, FixtureRepository};
 use history::HistoryView;
+#[cfg(not(target_arch = "wasm32"))]
 use repository::RepositoryBar;
+
+#[cfg(target_arch = "wasm32")]
+const MONOSPACE_FONT: &str = "Lilex";
+#[cfg(not(target_arch = "wasm32"))]
+const MONOSPACE_FONT: &str = "Consolas";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Surface {
@@ -24,11 +37,24 @@ pub(crate) struct WorkspaceView {
 
 impl WorkspaceView {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let history = cx.new(|cx| HistoryView::new(window, cx));
+        #[cfg(target_arch = "wasm32")]
+        let (repository, history, diff) = {
+            let fixture = FixtureRepository::default();
+            let history = cx.new(|cx| HistoryView::fixture(window, cx, fixture.commit_count()));
+            let diff = cx.new(|cx| DiffView::with_rows(cx, fixture.diff_rows()));
+            let bar = cx.new(|_| RepositoryBar::new(fixture, history.clone(), diff.clone()));
+            (bar, history, diff)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (repository, history, diff) = {
+            let history = cx.new(|cx| HistoryView::new(window, cx));
+            let bar = cx.new(|_| RepositoryBar::new(history.clone()));
+            (bar, history, cx.new(DiffView::new))
+        };
         Self {
-            repository: cx.new(|_| RepositoryBar::new(history.clone())),
+            repository,
             history,
-            diff: cx.new(DiffView::new),
+            diff,
             surface: Surface::History,
         }
     }
@@ -73,6 +99,9 @@ impl Render for WorkspaceView {
                                     .rounded_sm()
                                     .px_3()
                                     .py_1()
+                                    .when(cfg!(target_arch = "wasm32"), |tab| {
+                                        tab.flex().items_center().h(px(44.0))
+                                    })
                                     .text_sm()
                                     .bg(rgb(if surface == self.surface {
                                         0x263750
@@ -87,7 +116,33 @@ impl Render for WorkspaceView {
                                     .child(label)
                             },
                         ),
-                    ),
+                    )
+                    .children({
+                        #[cfg(target_arch = "wasm32")]
+                        let control = Some(
+                            div()
+                                .id("back-to-top")
+                                .role(Role::Button)
+                                .tab_stop(true)
+                                .cursor_pointer()
+                                .ml_auto()
+                                .flex()
+                                .items_center()
+                                .h(px(44.0))
+                                .px_3()
+                                .rounded_sm()
+                                .bg(rgb(0x263750))
+                                .text_sm()
+                                .on_click(cx.listener(|view, _, window, cx| match view.surface {
+                                    Surface::History => view.history.read(cx).back_to_top(window),
+                                    Surface::Diff => view.diff.read(cx).back_to_top(window),
+                                }))
+                                .child("Back to top"),
+                        );
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let control: Option<gpui::Stateful<gpui::Div>> = None;
+                        control
+                    }),
             )
             .child(
                 div()

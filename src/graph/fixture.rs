@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use super::{Author, Commit};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const COMMIT_COUNT: usize = 100_000;
 
 const BLOCK_SIZE: usize = 48;
