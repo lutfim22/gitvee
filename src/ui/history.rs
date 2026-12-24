@@ -6,7 +6,10 @@ use gpui::{
 };
 
 use crate::{
-    domain::{ReferenceKind, References},
+    domain::{
+        Reference, ReferenceKind, References,
+        graph_refs::{self, CommitRefs},
+    },
     graph::{Commit, History, Row, Segment, synthetic_commits},
 };
 
@@ -31,14 +34,7 @@ const BRANCH_CORNER_RADIUS: f32 = 8.0;
 const ID_WIDTH: f32 = 106.0;
 const AUTHOR_WIDTH: f32 = 156.0;
 
-#[derive(Default)]
-struct ReferenceLabel {
-    name: String,
-    current: bool,
-    extra: usize,
-}
-
-type ReferenceLabels = Arc<HashMap<String, ReferenceLabel>>;
+type ReferenceLabels = Arc<HashMap<String, CommitRefs>>;
 
 pub(super) struct CommitSelected(pub(super) Commit, pub(super) bool);
 #[cfg(not(target_arch = "wasm32"))]
@@ -59,6 +55,7 @@ pub(super) struct HistoryState {
 impl EventEmitter<CommitSelected> for HistoryView {}
 
 pub(crate) struct HistoryView {
+    open_refs: Option<String>,
     selected: Option<usize>,
     history: Option<Result<Arc<History>, &'static str>>,
     reference_labels: ReferenceLabels,
@@ -91,6 +88,7 @@ impl HistoryView {
         focus.focus(window, cx);
         Self {
             selected: None,
+            open_refs: None,
             reference_labels: Arc::default(),
             history: None,
             local: false,
@@ -148,6 +146,7 @@ impl HistoryView {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn restore(&mut self, state: HistoryState, cx: &mut Context<Self>) {
+        self.open_refs = None;
         self.history = state.history;
         self.reference_labels = state.reference_labels;
         self.local = true;
@@ -165,6 +164,7 @@ impl HistoryView {
         focus.focus(window, cx);
         Self {
             selected: None,
+            open_refs: None,
             reference_labels: Arc::default(),
             history: Some(layout_fixture(count).map(Arc::new)),
             local: false,
@@ -191,31 +191,11 @@ impl HistoryView {
     pub(super) fn show_reference_labels(
         &mut self,
         references: Option<&References>,
+        detached_head: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let mut labels: HashMap<String, ReferenceLabel> = HashMap::new();
-        if let Some(references) = references {
-            for reference in &references.entries {
-                if !matches!(
-                    reference.kind,
-                    ReferenceKind::Branch | ReferenceKind::Tag | ReferenceKind::Remote
-                ) {
-                    continue;
-                }
-                let Some(tip) = &reference.tip else { continue };
-                let label = labels.entry(tip.clone()).or_default();
-                if label.name.is_empty() {
-                    label.name.clone_from(&reference.name);
-                } else {
-                    label.extra += 1;
-                }
-                if reference.is_current {
-                    label.current = true;
-                    label.name.clone_from(&reference.name);
-                }
-            }
-        }
-        self.reference_labels = Arc::new(labels);
+        self.reference_labels = Arc::new(graph_refs::group(references, detached_head));
+        self.open_refs = None;
         cx.notify();
     }
 
@@ -320,11 +300,7 @@ impl Render for HistoryView {
                 Arc::clone(history),
                 &self.scroll,
                 compact,
-                if window.viewport_size().width < px(550.) {
-                    px(74.)
-                } else {
-                    px(ID_WIDTH)
-                },
+                window.viewport_size().width < px(550.),
                 self.reference_labels.clone(),
                 self.selected,
                 cx.weak_entity(),
@@ -391,12 +367,71 @@ impl Render for HistoryView {
                 let control: Option<gpui::Stateful<Div>> = None;
                 control
             })
+            .children(self.open_refs.as_ref().and_then(|oid| {
+                self.reference_labels.get(oid)?;
+                let index = self.reference_labels.clone();
+                let oid = oid.clone();
+                let count = index[&oid].refs.len();
+                Some(
+                    div()
+                        .px_4()
+                        .py_1()
+                        .flex_shrink_0()
+                        .bg(rgb(PANEL))
+                        .border_b_1()
+                        .border_color(rgb(DIVIDER))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_sm().child("References on this commit"))
+                                .child(super::control("close-graph-refs", "Close").on_click(
+                                    cx.listener(|view, _, window, cx| {
+                                        view.open_refs = None;
+                                        view.scroll.focus.focus(window, cx);
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            uniform_list("graph-ref-list", count, move |range, _, _| {
+                                index[&oid].refs[range]
+                                    .iter()
+                                    .map(|reference| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .h(px(28.))
+                                            .gap_2()
+                                            .child(ref_icon(reference))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .child(reference.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(SECONDARY))
+                                                    .child(ref_description(reference)),
+                                            )
+                                    })
+                                    .collect()
+                            })
+                            .h(px(count.min(5) as f32 * 28.)),
+                        ),
+                )
+            }))
             .child(content)
     }
 }
 
 #[derive(Clone, Copy)]
 struct HistoryColumns {
+    refs_width: gpui::Pixels,
     graph_width: gpui::Pixels,
     id_width: gpui::Pixels,
     compact: bool,
@@ -406,13 +441,16 @@ fn render_history(
     history: Arc<History>,
     scroll: &ViewportScroll,
     compact: bool,
-    id_width: gpui::Pixels,
+    narrow: bool,
     reference_labels: ReferenceLabels,
     selected: Option<usize>,
     view: WeakEntity<HistoryView>,
 ) -> AnyElement {
     let graph_width = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count() as f32);
+    let id_width = if narrow { px(0.) } else { px(ID_WIDTH) };
+    let refs_width = if narrow { px(108.) } else { px(157.) };
     let columns = HistoryColumns {
+        refs_width,
         graph_width,
         id_width,
         compact,
@@ -441,7 +479,12 @@ fn render_history(
                 .flex()
                 .flex_col()
                 .size_full()
-                .min_w(graph_width + id_width + px(author_width + RAIL_WIDTH + 120.0))
+                .min_w(
+                    refs_width
+                        + graph_width
+                        + id_width
+                        + px(author_width + RAIL_WIDTH + if narrow { 85. } else { 120. }),
+                )
                 .child(
                     div()
                         .flex()
@@ -452,8 +495,11 @@ fn render_history(
                         .border_color(rgb(DIVIDER))
                         .text_xs()
                         .text_color(rgb(SECONDARY))
+                        .child(div().w(refs_width).pl_2().child("Refs"))
                         .child(div().w(graph_width).pl_4().child("Graph"))
-                        .child(div().w(id_width).child("Commit"))
+                        .when(!narrow, |header| {
+                            header.child(div().w(id_width).child("Commit"))
+                        })
                         .child(div().flex_1().child("Subject"))
                         .when(!compact, |header| {
                             header.child(div().w(px(AUTHOR_WIDTH + RAIL_WIDTH)).child("Author"))
@@ -488,7 +534,14 @@ fn render_history(
                                             columns,
                                             start + offset,
                                             selected == Some(start + offset),
-                                            reference_labels.get(oid),
+                                            reference_labels.get(oid).is_some(),
+                                            ref_cell(
+                                                columns.refs_width,
+                                                reference_labels.get(oid),
+                                                oid,
+                                                start + offset,
+                                                view.clone(),
+                                            ),
                                         )
                                         .id(("commit-row", start + offset))
                                         .role(Role::Button)
@@ -523,12 +576,14 @@ fn render_row(
     columns: HistoryColumns,
     index: usize,
     selected: bool,
-    reference: Option<&ReferenceLabel>,
+    has_refs: bool,
+    refs: Div,
 ) -> Div {
     let HistoryColumns {
         graph_width,
         id_width,
         compact,
+        ..
     } = columns;
     let commit = &row.commit;
     let is_merge = commit.parents.len() > 1;
@@ -549,6 +604,7 @@ fn render_row(
             BACKGROUND
         }))
         .text_sm()
+        .child(refs)
         .child(
             div()
                 .relative()
@@ -556,14 +612,23 @@ fn render_row(
                 .h_full()
                 .flex_shrink_0()
                 .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, (), window, _| {
+                    canvas(|_, _, _| (), {
+                        let lane = row.lane;
+                        move |bounds: gpui::Bounds<gpui::Pixels>, (), window, _| {
+                            if has_refs {
+                                let y = bounds.origin.y + bounds.size.height * 0.5;
+                                let mut line = PathBuilder::stroke(px(1.));
+                                line.move_to(point(bounds.origin.x, y));
+                                line.line_to(point(bounds.origin.x + px(lane_center(lane)), y));
+                                if let Ok(path) = line.build() {
+                                    window.paint_path(path, lane_color(lane));
+                                }
+                            }
                             for segment in &segments {
                                 paint_segment(window, bounds, *segment);
                             }
-                        },
-                    )
+                        }
+                    })
                     .size_full(),
                 )
                 .child(commit_node(
@@ -572,22 +637,24 @@ fn render_row(
                     display_text(commit.author.initials.clone()),
                 )),
         )
-        .child(
-            div()
-                .w(id_width)
-                .flex_shrink_0()
-                .truncate()
-                .font_family(MONOSPACE_FONT)
-                .text_xs()
-                .text_color(rgb(SECONDARY))
-                .child(
-                    commit
-                        .oid
-                        .as_ref()
-                        .map(|id| id[..id.len().min(12)].to_owned())
-                        .unwrap_or_else(|| format!("{:06x}", commit.id)),
-                ),
-        )
+        .when(id_width > px(0.), |row| {
+            row.child(
+                div()
+                    .w(id_width)
+                    .flex_shrink_0()
+                    .truncate()
+                    .font_family(MONOSPACE_FONT)
+                    .text_xs()
+                    .text_color(rgb(SECONDARY))
+                    .child(
+                        commit
+                            .oid
+                            .as_ref()
+                            .map(|id| id[..id.len().min(12)].to_owned())
+                            .unwrap_or_else(|| format!("{:06x}", commit.id)),
+                    ),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -596,17 +663,6 @@ fn render_row(
                 .min_w_0()
                 .gap_2()
                 .pr_3()
-                .children(reference.map(|reference| {
-                    let caption = if reference.extra == 0 {
-                        reference.name.clone()
-                    } else {
-                        format!("{} +{}", reference.name, reference.extra)
-                    };
-                    history_badge(caption)
-                        .max_w(px(if compact { 76. } else { 130. }))
-                        .truncate()
-                        .when(reference.current, |badge| badge.bg(rgb(0x2b5075)))
-                }))
                 .when(is_merge && id_width >= px(ID_WIDTH), |subject| {
                     subject.child(history_badge("Merge"))
                 })
@@ -630,6 +686,110 @@ fn render_row(
                     .child(display_text(commit.author.name.clone())),
             )
         })
+}
+
+fn ref_cell(
+    width: gpui::Pixels,
+    refs: Option<&CommitRefs>,
+    oid: &str,
+    index: usize,
+    view: WeakEntity<HistoryView>,
+) -> Div {
+    let cell = div()
+        .w(width)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_1()
+        .pl_1();
+    let Some(refs) = refs else { return cell };
+    let cell = cell.when(refs.detached_head, |cell| cell.child(history_badge("HEAD")));
+    let Some(primary) = refs.refs.first() else {
+        return cell;
+    };
+    let extra = refs.refs.len() - 1;
+    let oid = oid.to_owned();
+    cell.child(
+        div()
+            .id(("graph-refs", index))
+            .role(Role::Button)
+            .tab_stop(true)
+            .aria_label(format!(
+                "{} · {} · {} references",
+                primary.name,
+                ref_description(primary),
+                refs.refs.len()
+            ))
+            .h(px(38.))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .focus_visible(|style| style.bg(rgb(0x365476)))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = view.update(cx, |history, cx| {
+                    history.open_refs =
+                        (history.open_refs.as_ref() != Some(&oid)).then(|| oid.clone());
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(rgb(if primary.is_current {
+                        0x2b5075
+                    } else {
+                        0x263448
+                    }))
+                    .child(ref_icon(primary))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .child(primary.name.clone()),
+                    ),
+            )
+            .when(extra > 0, |badge| {
+                badge.child(history_badge(format!("+{extra}")).px_1())
+            }),
+    )
+}
+
+fn ref_icon(reference: &Reference) -> Div {
+    let (mark, color) = match reference.kind {
+        ReferenceKind::Branch if reference.is_current => ("✓ L", 0x9dc8ff),
+        ReferenceKind::Branch => ("L", 0x9dc8ff),
+        ReferenceKind::Remote => ("R", 0x85d5ab),
+        ReferenceKind::Tag => ("T", 0xe6a977),
+        _ => ("", SECONDARY),
+    };
+    div()
+        .text_xs()
+        .font_family(MONOSPACE_FONT)
+        .flex_shrink_0()
+        .text_color(rgb(color))
+        .child(mark)
+}
+
+fn ref_description(reference: &Reference) -> &'static str {
+    match reference.kind {
+        ReferenceKind::Branch if reference.is_current => "Checked out · Local branch",
+        ReferenceKind::Branch => "Local branch",
+        ReferenceKind::Remote => "Remote branch",
+        ReferenceKind::Tag => "Tag",
+        ReferenceKind::Stash => "Stash",
+        ReferenceKind::Worktree => "Worktree",
+    }
 }
 
 fn display_text(text: Cow<'static, str>) -> SharedString {

@@ -62,6 +62,8 @@ The UI owns selection, focus and viewport state. Keep GPUI handles and pixel typ
 
 The workspace places the history, reference list, and commit inspection views according to available space. It keeps its selection and scroll state in GPUI entities. Native repository tabs retain their worktree snapshots in memory. Windows stores only pane sizes and visibility in its local layout settings.
 
+Graph reference ordering is defined and tested in `domain::graph_refs`. The graph view consumes the ordered references at each commit and places the checked-out branch, local branches, remote branches, and tags in that order. Equal-priority names sort alphabetically. Detached HEAD is a separate marker. Keep policy changes in the owning model and keep layout choices in the view.
+
 The Git adapter reads reference groups, a bounded history prefix, commit metadata, and file-level patches using full object IDs and literal Git paths. The inspection view requests commit details and changed files on selection. It serializes these reads and discards responses from superseded selections or repository activations. The single-threaded WASM entry point supplies synthetic records to the same views.
 
 ## Example — switch repositories during a slow read

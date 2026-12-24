@@ -29,7 +29,7 @@ Use the preview URL in Android Chrome and follow the browser checklist below. Ve
 ## Review in a browser
 
 1. Compare the build label with the pull request head. Open **Merge demo** in Android Chrome. In portrait, swipe the history and check the curves, merge junctions, and circular author initials.
-2. Open **Refs**. Check that `main` is marked **Current**. Expand **Tags** and tap `v0.1.0` to reveal its commit. Try **Back** from the reference view and scroll the graph again.
+2. Open **Refs**. Check that `main` is marked **Current**. Expand **Tags** and tap `v0.1.0` to reveal its commit. Try **Back** from the reference view and scroll the graph again. In the graph’s **Refs** column, tap the current branch or **+2** on the first commit to show all three references at its tip.
 3. Tap a commit and select `src/viewport.toml` from its changed files. Scroll the diff and open **File history**. Use **Back to diff**, **Back to files**, and **Back**. The selected commit should still be highlighted and the graph should return to its previous scroll position.
 4. Rotate to landscape while a commit or diff is open. Selection and the destination should carry over. On a wide screen, resize or collapse the side panes and try the split diff's **Expand** and **Restore**.
 5. Switch to **Empty demo** and confirm there are no commits or local branches. Switch back to **Merge demo** to return to the sample graph.
