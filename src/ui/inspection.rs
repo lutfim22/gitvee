@@ -341,6 +341,17 @@ impl Inspection {
             return;
         };
         let title = file.label();
+        let comparison = self.detail.as_ref().map_or_else(String::new, |detail| {
+            let commit = &detail.id[..detail.id.len().min(12)];
+            if let Some(parent) = detail.parents.get(self.parent) {
+                let parent_id = &parent[..parent.len().min(12)];
+                format!("{commit} vs parent {} · {parent_id}", self.parent + 1)
+            } else {
+                format!("{commit} vs empty tree")
+            }
+        });
+        self.diff
+            .update(cx, |diff, _| diff.set_comparison(comparison));
         self.file = Some(index);
         self.file_history = None;
         self.destination = Destination::Diff;
@@ -369,7 +380,11 @@ impl Inspection {
             return;
         }
         self.diff.update(cx, |diff, cx| {
-            diff.show_fixture(title, fixture_diff_count(), cx)
+            if title == "src/viewport.toml" {
+                diff.show_fixture(title, fixture_diff_count(), cx);
+            } else {
+                diff.show_lines(title.clone(), sample_patch(&title), cx);
+            }
         });
     }
 
@@ -580,4 +595,33 @@ fn fixture_diff_count() -> usize {
     {
         crate::editor::DIFF_LINE_COUNT
     }
+}
+
+fn sample_patch(path: &str) -> Vec<crate::editor::DiffLine> {
+    use crate::editor::{Change, DiffLine};
+    let (old, new) = match path {
+        "tests/history.rs" => (
+            None,
+            "#[test]\nfn preserves_selected_commit() {\n    assert_eq!(restored_commit(), selected_commit());\n}",
+        ),
+        "docs/history.md" => (
+            Some("History follows the selected checkout."),
+            "Select a reference to view history from its tip.",
+        ),
+        _ => (Some("let limit = 100;"), "let limit = 500;"),
+    };
+    old.into_iter()
+        .map(|text| DiffLine {
+            old: Some(1),
+            new: None,
+            change: Change::Removed,
+            text: text.into(),
+        })
+        .chain(new.lines().enumerate().map(|(index, text)| DiffLine {
+            old: None,
+            new: Some(index + 1),
+            change: Change::Added,
+            text: text.into(),
+        }))
+        .collect()
 }

@@ -19,7 +19,6 @@ const MARKER_WIDTH: f32 = 26.0;
 enum DiffContent {
     Message(&'static str),
     Fixture(usize),
-    #[cfg(not(target_arch = "wasm32"))]
     Lines(Rc<Vec<DiffLine>>),
 }
 
@@ -28,7 +27,6 @@ impl DiffContent {
         match self {
             Self::Message(_) => 0,
             Self::Fixture(count) => *count,
-            #[cfg(not(target_arch = "wasm32"))]
             Self::Lines(lines) => lines.len(),
         }
     }
@@ -36,6 +34,7 @@ impl DiffContent {
 
 pub(super) struct DiffView {
     title: String,
+    comparison: String,
     content: Rc<DiffContent>,
     scroll: ViewportScroll,
 }
@@ -44,9 +43,14 @@ impl DiffView {
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
         Self {
             title: String::new(),
+            comparison: String::new(),
             content: Rc::new(DiffContent::Message("Select a changed file.")),
             scroll: ViewportScroll::new(cx.focus_handle().tab_stop(true)),
         }
+    }
+
+    pub(super) fn set_comparison(&mut self, comparison: String) {
+        self.comparison = comparison;
     }
 
     pub(super) fn show_fixture(&mut self, title: String, rows: usize, cx: &mut Context<Self>) {
@@ -68,7 +72,6 @@ impl DiffView {
         self.show(title, DiffContent::Message(message), cx);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn show_lines(
         &mut self,
         title: String,
@@ -121,6 +124,13 @@ impl Render for DiffView {
                     .border_b_1()
                     .border_color(rgb(0x293443))
                     .child(div().truncate().text_sm().child(self.title.clone()))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(0x9baec3))
+                            .child(self.comparison.clone()),
+                    )
                     .child(div().mt_1().text_sm().text_color(rgb(0x9baec3)).children(
                         (count > 0).then(|| format!("Unified diff · {} rows", group_digits(count))),
                     )),
@@ -159,7 +169,6 @@ impl Render for DiffView {
                                                     DiffContent::Fixture(_) => {
                                                         synthetic_line(index)
                                                     }
-                                                    #[cfg(not(target_arch = "wasm32"))]
                                                     DiffContent::Lines(lines) => {
                                                         lines[index].clone()
                                                     }
