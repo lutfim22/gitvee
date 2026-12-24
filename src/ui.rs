@@ -65,7 +65,7 @@ impl WorkspaceView {
             let references = fixture.references();
             let history = cx.new(|cx| {
                 let mut history = HistoryView::fixture(window, cx, fixture.commit_count());
-                history.show_reference_labels(Some(&references), cx);
+                history.show_reference_labels(Some(&references), None, cx);
                 history
             });
             let branches = cx.new(|cx| BranchesView::new(Some(references), cx));

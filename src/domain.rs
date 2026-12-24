@@ -72,3 +72,5 @@ pub(crate) struct FileHistory {
     pub(crate) entries: Vec<FileHistoryEntry>,
     pub(crate) truncated: bool,
 }
+
+pub(crate) mod graph_refs;

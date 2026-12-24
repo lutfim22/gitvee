@@ -38,7 +38,9 @@ impl FixtureRepository {
             (ReferenceKind::Branch, "release/alpha", 104),
             (ReferenceKind::Branch, "spike/graph-layout", 112),
             (ReferenceKind::Branch, "test/large-repository", 100),
-            (ReferenceKind::Remote, "origin/main", 126),
+            (ReferenceKind::Remote, "origin/main", 128),
+            (ReferenceKind::Remote, "origin/feature/history", 126),
+            (ReferenceKind::Tag, "v0.2.0", 128),
             (ReferenceKind::Tag, "v0.1.0", 112),
             (
                 ReferenceKind::Stash,
@@ -93,7 +95,7 @@ impl FixtureBar {
         let references = fixture.references();
         self.history.update(cx, |history, cx| {
             history.show_fixture(fixture.commit_count(), cx);
-            history.show_reference_labels(Some(&references), cx);
+            history.show_reference_labels(Some(&references), None, cx);
         });
         self.inspection
             .update(cx, |inspection, cx| inspection.reset(cx));
