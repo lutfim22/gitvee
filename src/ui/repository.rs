@@ -84,6 +84,24 @@ impl RepositoryBar {
         }
     }
 
+    pub(super) fn active_root(&self) -> Option<PathBuf> {
+        self.session
+            .active
+            .as_ref()
+            .filter(|_| !self.picker_open && !self.session.is_opening())
+            .map(|repo| repo.root.clone())
+    }
+
+    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(root) = self
+            .active_root()
+            .and_then(|root| self.session.request_open(root))
+        {
+            self.read_folder(root, cx);
+            cx.notify();
+        }
+    }
+
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
         if self.picker_open {
             return;

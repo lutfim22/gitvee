@@ -1,4 +1,5 @@
 mod branches;
+mod changes;
 mod diff;
 #[cfg(target_arch = "wasm32")]
 mod fixture_repository;
@@ -38,6 +39,8 @@ enum ResizePane {
 
 pub(crate) struct WorkspaceView {
     repository: Entity<RepositoryBar>,
+    changes: Option<Entity<changes::Changes>>,
+    changes_open: bool,
     history: Entity<HistoryView>,
     inspection: Entity<Inspection>,
     branches: Entity<BranchesView>,
@@ -114,6 +117,7 @@ impl WorkspaceView {
             },
         )
         .detach();
+        cx.observe(&repository, |_, _, cx| cx.notify()).detach();
         cx.observe(&inspection, |_, _, cx| cx.notify()).detach();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -136,6 +140,8 @@ impl WorkspaceView {
             .detach();
         }
         Self {
+            changes: None,
+            changes_open: false,
             repository,
             history,
             inspection,
@@ -153,6 +159,34 @@ impl WorkspaceView {
             #[cfg(not(target_arch = "wasm32"))]
             pending_settings: None,
         }
+    }
+
+    fn open_changes(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(root) = self.repository.read(cx).active_root() else {
+                return;
+            };
+            self.changes = Some(cx.new(|cx| changes::Changes::new(root, cx)));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.changes.is_none() {
+            self.changes = Some(cx.new(changes::Changes::new));
+        }
+        self.changes_open = true;
+        cx.notify();
+    }
+
+    fn close_changes(&mut self, cx: &mut Context<Self>) {
+        if self.changes.as_ref().is_some_and(|view| view.read(cx).busy) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.changes.take().is_some_and(|v| v.read(cx).changed) {
+            self.repository.update(cx, |bar, cx| bar.refresh(cx));
+        }
+        self.changes_open = false;
+        cx.notify();
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -242,6 +276,28 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.changes_open
+            && let Some(changes) = self.changes.clone()
+        {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(0x11161d))
+                .text_color(rgb(0xeaf0f8))
+                .child(
+                    div().p_1().child(
+                        control("close-working-tree", "Back to history")
+                            .on_click(cx.listener(|view, _, _, cx| view.close_changes(cx))),
+                    ),
+                )
+                .child(div().min_h_0().flex_1().child(changes))
+                .into_any_element();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let can_open_changes = self.repository.read(cx).active_root().is_some();
+        #[cfg(target_arch = "wasm32")]
+        let can_open_changes = true;
         let size = window.viewport_size();
         let desktop = size.width >= px(950.);
         let side = size.width >= px(665.);
@@ -406,6 +462,12 @@ impl Render for WorkspaceView {
                         })),
                 )
             })
+            .when(show_graph && can_open_changes, |bar| {
+                bar.child(
+                    control("open-changes", "Changes")
+                        .on_click(cx.listener(|view, _, _, cx| view.open_changes(cx))),
+                )
+            })
             .when(!show_graph, |bar| {
                 bar.child(div().min_w_0().truncate().text_sm().child(title))
             })
@@ -531,6 +593,7 @@ impl Render for WorkspaceView {
                             }),
                     ),
             )
+            .into_any_element()
     }
 }
 
