@@ -37,3 +37,12 @@ Use the preview URL in Android Chrome and follow the browser checklist below. Ve
 The reference name filter accepts hardware keyboard input. The group list and its references can be explored by touch.
 
 The browser check covers the shared views and fixture behavior. Use the [Windows checklist](WINDOWS_SPIKE.md) separately for platform behavior and the [Windows benchmark protocol](WINDOWS_BENCHMARK.md) for native performance.
+
+## Review the working tree on Android
+
+1. Open **Changes** from History. The practice checkout starts with one staged file, one unstaged file, and one untracked file.
+2. Tap **notes.txt** to inspect its added line. Tap **Back to changes**, then **Stage** beside that file. It appears under **Staged**. **Unstage** returns it to **Untracked**.
+3. Open **Actions**, choose **Commit**, edit the suggested message, and tap **Confirm Commit**. Only the staged entries disappear.
+4. Choose **Stash changes** and confirm to reach a clean checkout. Choose **Merge**, use the suggested fixture branch, and confirm. Test **Abort**, or tap **Simulate resolution** and then **Continue**. The preview retains all changes in memory until reload.
+
+The practice checkout models the interaction flow. Validate hooks, authentication, real refs, the Git index and filesystem effects separately using the Windows executable and a disposable repository.
