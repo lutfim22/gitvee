@@ -515,6 +515,28 @@ mod operations {
     }
 
     #[test]
+    fn checkout_merge_and_cherry_pick_preserve_an_ignored_file_at_a_tracked_destination() {
+        let fixture = Fixture::new();
+        let root = fixture.init();
+        configure(&fixture, &root);
+        fs::write(root.join(".gitignore"), "local.txt\n").unwrap();
+        fixture.git(&root, &["add", ".gitignore"]);
+        run_action(&root, Action::Commit, "Ignore personal notes").unwrap();
+        run_action(&root, Action::CreateBranch, "topic").unwrap();
+        fs::write(root.join("local.txt"), "published").unwrap();
+        fixture.git(&root, &["add", "--force", "local.txt"]);
+        run_action(&root, Action::Commit, "Track sample").unwrap();
+        let topic = status(&root).unwrap().head.unwrap();
+        run_action(&root, Action::Switch, "main").unwrap();
+        fs::write(root.join("local.txt"), "personal").unwrap();
+        assert!(run_action(&root, Action::CherryPick, &topic).is_err());
+        assert!(run_action(&root, Action::Switch, "topic").is_err());
+        assert!(run_action(&root, Action::Merge, "topic").is_err());
+        assert_eq!(status(&root).unwrap().branch.as_deref(), Some("main"));
+        assert_eq!(fs::read(root.join("local.txt")).unwrap(), b"personal");
+    }
+
+    #[test]
     fn merge_conflict_can_abort_or_continue_after_external_resolution() {
         let fixture = Fixture::new();
         let root = fixture.init();
