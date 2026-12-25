@@ -28,9 +28,6 @@ fn marker(line: &str) -> Option<(u8, usize)> {
         return None;
     }
     let width = line.bytes().take_while(|&byte| byte == symbol).count();
-    if width < 7 {
-        return None;
-    }
     let tail = &line[width..];
     (tail.is_empty() || (symbol != b'=' && tail.starts_with(' '))).then_some((symbol, width))
 }
@@ -90,7 +87,9 @@ pub(crate) fn choose(text: &str, block: &Block, choice: Choice) -> String {
 }
 
 pub(crate) fn contains_markers(text: &str) -> bool {
-    text.lines().any(|line| marker(line).is_some())
+    text.lines()
+        .any(|line| marker(line).is_some_and(|(_, width)| width >= 7))
+        || !blocks(text).is_empty()
 }
 
 #[cfg(test)]
@@ -102,6 +101,9 @@ mod tests {
         let input = "<<<<<<<<<<< HEAD\nleft\n===========\nright\n>>>>>>>>>>> topic\n";
         assert!(contains_markers(input));
         assert_eq!(blocks(input).len(), 1);
+        let short = "<<< HEAD\nleft\n===\nright\n>>> topic\n";
+        assert!(contains_markers(short));
+        assert_eq!(blocks(short).len(), 1);
     }
 
     #[test]
