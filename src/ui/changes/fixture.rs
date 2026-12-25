@@ -143,6 +143,28 @@ impl Practice {
     }
 
     pub fn patch(&self, file: &FileChange) -> Vec<DiffLine> {
+        if file.path == b"src/layout.rs"
+            && file.area == Area::Staged
+            && let Some(text) = &self.resolution
+        {
+            let old = "const GAP: u8 = 8;";
+            if text.trim_end_matches(['\r', '\n']) == old {
+                return Vec::new();
+            }
+            let mut lines = vec![DiffLine {
+                old: Some(1),
+                new: None,
+                change: Change::Removed,
+                text: old.into(),
+            }];
+            lines.extend(text.lines().enumerate().map(|(index, line)| DiffLine {
+                old: None,
+                new: Some(index + 1),
+                change: Change::Added,
+                text: line.to_owned().into(),
+            }));
+            return lines;
+        }
         let (old, new) = match file.path.as_slice() {
             b"src/layout.rs" => ("const GAP: u8 = 4;", "const GAP: u8 = 8;"),
             b"notes.txt" => ("", "Review the workspace on a phone."),
@@ -532,7 +554,7 @@ impl Practice {
                         code: 'U',
                     }];
                     return Err(
-                        "Fixture merge conflict. Abort, or simulate an external resolution to continue.",
+                        "Fixture merge conflict. Open the conflicted file or abort the merge.",
                     );
                 }
             }
@@ -548,7 +570,9 @@ impl Practice {
                         area: Area::Conflict,
                         code: 'U',
                     }];
-                    return Err("Fixture conflict. Abort, or simulate a resolution to continue.");
+                    return Err(
+                        "Fixture conflict. Open the conflicted file or abort the operation.",
+                    );
                 }
                 if arg != &format!("{:040x}", 127) {
                     return Err("Use the suggested fixture commit ID.");

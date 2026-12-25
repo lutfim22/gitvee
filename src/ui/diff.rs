@@ -152,8 +152,7 @@ impl DiffView {
             .child(
                 super::control("diff-layout", label).on_click(cx.listener(|view, _, _, cx| {
                     view.split = !view.split;
-                    view.hunk = view.hunk.saturating_add(1);
-                    view.jump(false, cx);
+                    view.scroll_to_hunk(cx);
                 })),
             )
             .when(self.changes.len() > 1, |bar| {
@@ -210,10 +209,7 @@ impl Render for DiffView {
         let count = if split { pairs.len() } else { content.len() };
         let line_selected = self.line;
         let can_stage = self.staging.is_some();
-        let syntax = matches!(
-            self.title.rsplit_once('.').map(|(_, ext)| ext),
-            Some("rs" | "js" | "ts" | "py" | "toml" | "json" | "c" | "cpp")
-        );
+        let syntax = syntax_path(&self.title);
         let view = cx.weak_entity();
         let message = if let DiffContent::Message(message) = *content {
             Some(message)
@@ -379,7 +375,14 @@ fn render_line(line: DiffLine, side: Option<bool>, syntax: bool) -> Div {
         )
 }
 
-fn highlight(text: &str) -> Div {
+pub(super) fn syntax_path(path: &str) -> bool {
+    matches!(
+        path.rsplit_once('.').map(|(_, ext)| ext),
+        Some("rs" | "js" | "ts" | "py" | "toml" | "json" | "c" | "cpp")
+    )
+}
+
+pub(super) fn highlight(text: &str) -> Div {
     let mut out = div()
         .flex()
         .items_center()
