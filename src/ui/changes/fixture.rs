@@ -9,6 +9,12 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone)]
+pub(in crate::ui) struct FixtureChange {
+    pub message: String,
+    pub files: Vec<(crate::domain::ChangedFile, Vec<DiffLine>)>,
+}
+
 // The practice checkout owns both the working tree and the history it changes.
 pub(in crate::ui) struct Practice {
     pub state: Status,
@@ -16,7 +22,8 @@ pub(in crate::ui) struct Practice {
     tags: BTreeMap<String, String>,
     commits: Vec<Commit>,
     merge_parent: Option<usize>,
-    stash: Vec<FileChange>,
+    stashes: Vec<(Commit, Vec<FileChange>)>,
+    snapshots: BTreeMap<usize, FixtureChange>,
     next: u64,
     remote_branches: BTreeMap<String, String>,
 }
@@ -58,7 +65,8 @@ impl Default for Practice {
             tags: BTreeMap::new(),
             commits: synthetic_commits(128),
             merge_parent: None,
-            stash: Vec::new(),
+            stashes: Vec::new(),
+            snapshots: BTreeMap::new(),
             next: 129,
             remote_branches: [
                 ("main".into(), head),
@@ -118,7 +126,8 @@ impl Practice {
             branches: BTreeMap::new(),
             tags: BTreeMap::new(),
             commits: Vec::new(),
-            stash: Vec::new(),
+            stashes: Vec::new(),
+            snapshots: BTreeMap::new(),
             next: 1,
             remote_branches: BTreeMap::new(),
             merge_parent: None,
@@ -134,15 +143,17 @@ impl Practice {
             .into_iter()
             .collect();
         let commits = self
-            .commits
+            .stashes
             .iter()
-            .filter_map(|commit| {
+            .rev()
+            .map(|(stash, _)| stash.clone())
+            .chain(self.commits.iter().filter_map(|commit| {
                 if !reachable.remove(&commit.id) {
                     return None;
                 }
                 reachable.extend(commit.parents.iter().copied());
                 Some(commit.clone())
-            })
+            }))
             .collect();
         Arc::new(History::layout(commits).expect("practice commits use ordered parent IDs"))
     }
@@ -181,6 +192,18 @@ impl Practice {
                     is_current: false,
                 }),
         );
+        refs.entries.extend(
+            self.stashes
+                .iter()
+                .rev()
+                .enumerate()
+                .map(|(index, (entry, _))| Reference {
+                    kind: ReferenceKind::Stash,
+                    name: format!("stash@{{{index}}} · {}", entry.subject),
+                    tip: Some(format!("{:06x}", entry.id)),
+                    is_current: false,
+                }),
+        );
         for worktree in refs
             .entries
             .iter_mut()
@@ -189,6 +212,70 @@ impl Practice {
             worktree.tip = self.state.head.as_deref().and_then(short_id);
         }
         refs
+    }
+
+    pub fn snapshot(&self, id: usize) -> Option<FixtureChange> {
+        self.snapshots.get(&id).cloned()
+    }
+
+    fn capture(&self, message: &str, files: impl Iterator<Item = FileChange>) -> FixtureChange {
+        let mut seen = HashSet::new();
+        FixtureChange {
+            message: message.into(),
+            files: files
+                .filter(|file| seen.insert(file.path.clone()))
+                .map(|file| {
+                    let patch = self.patch(&file);
+                    let status = if file.area == Area::Untracked {
+                        'A'
+                    } else {
+                        file.code
+                    };
+                    (
+                        crate::domain::ChangedFile {
+                            path: file.path,
+                            status,
+                            previous_path: None,
+                        },
+                        patch,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn stash_changes(&mut self) -> Result<(), &'static str> {
+        if self.stashes.len() >= 64 {
+            return Err("Reload the preview to reset its stash list.");
+        }
+        let parent = self
+            .state
+            .head
+            .as_deref()
+            .and_then(commit_number)
+            .ok_or("Commit before stashing.")?;
+        let id = self.next as usize;
+        self.next += 1;
+        let message = format!(
+            "WIP on {}",
+            self.state.branch.as_deref().unwrap_or("detached HEAD")
+        );
+        let snapshot = self.capture(&message, self.state.files.iter().cloned());
+        let entry = Commit {
+            id,
+            parents: vec![parent],
+            subject: message.into(),
+            author: Author {
+                name: "Preview User".into(),
+                initials: "PU".into(),
+            },
+            oid: None,
+        };
+        self.snapshots.insert(id, snapshot);
+        self.stashes
+            .push((entry, std::mem::take(&mut self.state.files)));
+        self.state.stash = Some(format!("{id:040x}"));
+        Ok(())
     }
 
     fn record(
@@ -231,6 +318,26 @@ impl Practice {
             },
             oid: None,
         };
+        let mut snapshot = self.capture(
+            subject,
+            self.state
+                .files
+                .iter()
+                .filter(|file| file.area == Area::Staged)
+                .cloned(),
+        );
+        if amend && let Some(previous) = current.and_then(|current| self.snapshots.get(&current)) {
+            for (file, patch) in &previous.files {
+                if !snapshot
+                    .files
+                    .iter()
+                    .any(|(entry, _)| entry.path == file.path)
+                {
+                    snapshot.files.push((file.clone(), patch.clone()));
+                }
+            }
+        }
+        self.snapshots.insert(commit.id, snapshot);
         self.commits.insert(0, commit);
         let id = format!("{:040x}", self.next);
         self.next += 1;
@@ -299,11 +406,15 @@ impl Practice {
                 self.tags
                     .insert(arg.clone(), self.state.head.clone().unwrap_or_default());
             }
-            Stash => {
-                self.stash = std::mem::take(&mut self.state.files);
-                self.state.stash = self.state.head.clone();
+            Stash => self.stash_changes()?,
+            ApplyStash => {
+                self.state.files = self
+                    .stashes
+                    .last()
+                    .ok_or("There are no stashes.")?
+                    .1
+                    .clone();
             }
-            ApplyStash => self.state.files = self.stash.clone(),
             Fetch => {}
             Push => {
                 let branch = self

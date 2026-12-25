@@ -56,6 +56,40 @@ pub(crate) fn read_commit(root: &Path, id: &str) -> Result<CommitDetails, Metada
     })
 }
 
+pub(crate) struct StashDetails {
+    pub(crate) detail: CommitDetails,
+    pub(crate) changes: Vec<ChangedFile>,
+    pub(crate) untracked: Option<UntrackedFiles>,
+}
+
+#[derive(Clone)]
+pub(crate) struct UntrackedFiles {
+    pub(crate) revision: String,
+    pub(crate) paths: Vec<Vec<u8>>,
+}
+
+pub(crate) fn read_stash(root: &Path, id: &str) -> Result<StashDetails, MetadataError> {
+    let mut detail = read_commit(root, id)?;
+    let mut changes = read_changes(root, id, detail.parents.first().map(String::as_str))?;
+    let untracked = if let Some(revision) = detail.parents.get(2) {
+        let files = read_changes(root, revision, None)?;
+        let paths = files.iter().map(|file| file.path.clone()).collect();
+        changes.extend(files);
+        Some(UntrackedFiles {
+            revision: revision.clone(),
+            paths,
+        })
+    } else {
+        None
+    };
+    detail.parents.truncate(1);
+    Ok(StashDetails {
+        detail,
+        changes,
+        untracked,
+    })
+}
+
 pub(crate) fn read_changes(
     root: &Path,
     id: &str,

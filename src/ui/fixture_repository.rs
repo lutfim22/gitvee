@@ -31,11 +31,6 @@ impl FixtureRepository {
         let entries = [
             (ReferenceKind::Tag, "v0.2.0", 128),
             (ReferenceKind::Tag, "v0.1.0", 112),
-            (
-                ReferenceKind::Stash,
-                "stash@{0} · Update workspace notes",
-                111,
-            ),
             (ReferenceKind::Worktree, "sample-app", 128),
         ]
         .into_iter()
@@ -90,6 +85,18 @@ impl FixtureBar {
                 .get_or_insert_with(|| cx.new(|cx| Changes::new(Practice::empty(), cx)))
                 .clone(),
         }
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        id: usize,
+        cx: &gpui::App,
+    ) -> Option<super::changes::fixture::FixtureChange> {
+        let panel = match self.active {
+            FixtureRepository::Merge => &self.practice,
+            FixtureRepository::Empty => &self.empty,
+        };
+        panel.as_ref()?.read(cx).practice().snapshot(id)
     }
 
     pub(super) fn sync_graph(&mut self, keep_position: bool, cx: &mut Context<Self>) {

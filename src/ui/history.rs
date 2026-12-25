@@ -204,14 +204,49 @@ impl HistoryView {
 
     pub(super) fn set_working_tree(&mut self, count: usize, cx: &mut Context<Self>) {
         let before = self.leading_rows();
+        let old_index = self.wip_index();
         self.working_tree = count;
-        let shift = self.leading_rows() as f32 - before as f32;
-        self.shift_scroll(shift);
+        let after = self.leading_rows();
+        if before != after {
+            let index = if before > 0 {
+                old_index
+            } else {
+                self.wip_index()
+            };
+            let offset = self.scroll.list.0.borrow().base_handle.offset().y;
+            if -offset >= px(index as f32 * ROW_HEIGHT) {
+                self.shift_scroll(after as f32 - before as f32);
+            }
+        }
         cx.notify();
     }
 
     fn leading_rows(&self) -> usize {
         usize::from(self.working_tree > 0 && self.scope == "HEAD")
+    }
+
+    pub(super) fn is_stash(&self, commit: &Commit) -> bool {
+        stash_row(&self.reference_labels, commit)
+    }
+
+    fn wip_index(&self) -> usize {
+        if self.leading_rows() == 0 {
+            return 0;
+        }
+        self.history
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map_or(0, |history| {
+                history
+                    .rows_in(0..history.len())
+                    .iter()
+                    .take_while(|row| self.is_stash(&row.commit))
+                    .count()
+            })
+    }
+
+    fn display_index(&self, index: usize) -> usize {
+        index + usize::from(self.leading_rows() > 0 && index >= self.wip_index())
     }
 
     pub(super) fn has_selection(&self) -> bool {
@@ -235,8 +270,9 @@ impl HistoryView {
             };
             self.selected = self.selected.and_then(position);
             let offset = self.scroll.list.0.borrow().base_handle.offset().y;
-            let index = ((-f32::from(offset) / ROW_HEIGHT).max(0.) as usize)
-                .saturating_sub(self.leading_rows());
+            let display = (-f32::from(offset) / ROW_HEIGHT).max(0.) as usize;
+            let index =
+                display - usize::from(self.leading_rows() > 0 && display > self.wip_index());
             if let Some(replacement) = position(index) {
                 self.shift_scroll(replacement as f32 - index as f32);
             }
@@ -286,7 +322,7 @@ impl HistoryView {
         if let Some(index) = index {
             self.scroll
                 .list
-                .scroll_to_item(index + self.leading_rows(), gpui::ScrollStrategy::Center);
+                .scroll_to_item(self.display_index(index), gpui::ScrollStrategy::Center);
             self.select(index, false, cx);
         }
         index.is_some()
@@ -311,7 +347,7 @@ impl HistoryView {
         };
         self.scroll
             .list
-            .scroll_to_item(index + self.leading_rows(), gpui::ScrollStrategy::Top);
+            .scroll_to_item(self.display_index(index), gpui::ScrollStrategy::Top);
         self.select(index, open, cx);
         true
     }
@@ -344,18 +380,33 @@ impl gpui::Focusable for HistoryView {
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = window.viewport_size().width < px(1430.0);
+        let commit_count = |history: &History| {
+            if self
+                .reference_labels
+                .values()
+                .any(|labels| labels.stash.is_some())
+            {
+                history
+                    .rows_in(0..history.len())
+                    .iter()
+                    .filter(|row| !self.is_stash(&row.commit))
+                    .count()
+            } else {
+                history.len()
+            }
+        };
         let subtitle = match &self.history {
             Some(Ok(history)) if self.local => {
                 let prefix = if self.truncated { "First " } else { "" };
                 format!(
                     "{} · {prefix}{} commits",
                     self.scope,
-                    group_digits(history.len())
+                    group_digits(commit_count(history))
                 )
             }
             Some(Ok(history)) => format!(
                 "Synthetic history  ·  {} commits",
-                group_digits(history.len())
+                group_digits(commit_count(history))
             ),
             Some(Err(_)) => "History unavailable".into(),
             None => "Building synthetic history…".into(),
@@ -382,7 +433,7 @@ impl Render for HistoryView {
                 self.reference_labels.clone(),
                 self.selected,
                 cx.weak_entity(),
-                working_tree,
+                (working_tree, self.wip_index()),
             ),
             Some(Err(message)) => div().p_6().child(*message).into_any_element(),
             None => div().into_any_element(),
@@ -516,6 +567,24 @@ struct HistoryColumns {
     compact: bool,
 }
 
+fn stash_row(labels: &ReferenceLabels, commit: &Commit) -> bool {
+    if let Some(oid) = &commit.oid {
+        labels.get(oid).is_some_and(|entry| entry.stash.is_some())
+    } else {
+        labels
+            .get(&format!("{:06x}", commit.id))
+            .is_some_and(|entry| entry.stash.is_some())
+    }
+}
+
+fn incoming_lane(segment: &Segment) -> Option<usize> {
+    match *segment {
+        Segment::Through { lane } | Segment::Incoming { lane } => Some(lane),
+        Segment::Join { branch, .. } => Some(branch),
+        _ => None,
+    }
+}
+
 fn render_history(
     history: Arc<History>,
     scroll: &ViewportScroll,
@@ -523,7 +592,7 @@ fn render_history(
     reference_labels: ReferenceLabels,
     selected: Option<usize>,
     view: WeakEntity<HistoryView>,
-    working_tree: usize,
+    (working_tree, wip_index): (usize, usize),
 ) -> AnyElement {
     let graph_width = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count().max(1) as f32);
     let id_width = if narrow { px(0.) } else { px(ID_WIDTH) };
@@ -598,19 +667,30 @@ fn render_history(
                                     let shift = usize::from(working_tree > 0);
                                     range
                                         .map(|display_index| {
-                                            if display_index < shift {
+                                            if shift > 0 && display_index == wip_index {
                                                 let head_lane = history
-                                                    .rows_in(0..1)
-                                                    .first()
-                                                    .map(|row| row.lane);
+                                                    .rows_in(wip_index..wip_index + 1)
+                                                    .first();
                                                 return render_working_tree(
                                                     columns,
-                                                    head_lane,
+                                                    head_lane.map(|head| head.lane),
+                                                    head_lane
+                                                        .map(|head| {
+                                                            history
+                                                                .segments(head)
+                                                                .iter()
+                                                                .filter_map(incoming_lane)
+                                                                .collect()
+                                                        })
+                                                        .unwrap_or_default(),
                                                     working_tree,
                                                     view.clone(),
                                                 );
                                             }
-                                            let index = display_index - shift;
+                                            let index = display_index
+                                                - usize::from(
+                                                    shift > 0 && display_index > wip_index,
+                                                );
                                             let row = &history.rows_in(index..index + 1)[0];
                                             let commit = &row.commit;
                                             let fixture_id;
@@ -626,14 +706,33 @@ fn render_history(
                                                 columns,
                                                 index,
                                                 selected == Some(index),
-                                                reference_labels.get(oid).is_some(),
-                                                ref_cell(
-                                                    columns.refs_width,
-                                                    reference_labels.get(oid),
-                                                    oid,
-                                                    index,
-                                                    view.clone(),
-                                                ),
+                                                reference_labels.get(oid),
+                                                if let Some(stash) = reference_labels
+                                                    .get(oid)
+                                                    .and_then(|refs| refs.stash.as_ref())
+                                                {
+                                                    let index = stash
+                                                        .name
+                                                        .split_once("@{")
+                                                        .and_then(|(_, tail)| tail.split_once('}'))
+                                                        .map(|(number, _)| number);
+                                                    div()
+                                                        .w(columns.refs_width)
+                                                        .pl_2()
+                                                        .flex_shrink_0()
+                                                        .child(history_badge(index.map_or_else(
+                                                            || "Stash".to_owned(),
+                                                            |number| format!("Stash {number}"),
+                                                        )))
+                                                } else {
+                                                    ref_cell(
+                                                        columns.refs_width,
+                                                        reference_labels.get(oid),
+                                                        oid,
+                                                        index,
+                                                        view.clone(),
+                                                    )
+                                                },
                                             )
                                             .id(("commit-row", index))
                                             .role(Role::Button)
@@ -668,6 +767,7 @@ fn render_history(
 fn render_working_tree(
     columns: HistoryColumns,
     head_lane: Option<usize>,
+    incoming: Vec<usize>,
     paths: usize,
     view: WeakEntity<HistoryView>,
 ) -> gpui::Stateful<Div> {
@@ -706,7 +806,10 @@ fn render_working_tree(
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
-                            if head_lane.is_some() {
+                            for lane in incoming.iter().copied() {
+                                paint_segment(window, bounds, Segment::Through { lane });
+                            }
+                            if head_lane.is_some() && !incoming.contains(&lane) {
                                 paint_segment(
                                     window,
                                     bounds,
@@ -762,7 +865,7 @@ fn render_row(
     columns: HistoryColumns,
     index: usize,
     selected: bool,
-    has_refs: bool,
+    refs_at_commit: Option<&CommitRefs>,
     refs: Div,
 ) -> Div {
     let HistoryColumns {
@@ -772,7 +875,9 @@ fn render_row(
         ..
     } = columns;
     let commit = &row.commit;
-    let is_merge = commit.parents.len() > 1;
+    let stash = refs_at_commit.is_some_and(|refs| refs.stash.is_some());
+    let has_refs = refs_at_commit.is_some_and(|refs| !refs.refs.is_empty() || refs.detached_head);
+    let is_merge = !stash && commit.parents.len() > 1;
     let at_boundary = segments
         .iter()
         .any(|edge| matches!(edge, Segment::Boundary { .. }));
@@ -811,17 +916,56 @@ fn render_row(
                                 }
                             }
                             for segment in &segments {
-                                paint_segment(window, bounds, *segment);
+                                if stash
+                                    && let Segment::Parent { from, to } = *segment
+                                    && from == to
+                                {
+                                    let x = bounds.origin.x + px(lane_center(from));
+                                    for y in [1., 7., 13.] {
+                                        let start =
+                                            bounds.origin.y + bounds.size.height / 2. + px(y);
+                                        let mut path = PathBuilder::stroke(px(2.));
+                                        path.move_to(point(x, start));
+                                        path.line_to(point(x, start + px(3.)));
+                                        if let Ok(path) = path.build() {
+                                            window.paint_path(path, lane_color(to));
+                                        }
+                                    }
+                                } else {
+                                    paint_segment(window, bounds, *segment);
+                                }
                             }
                         }
                     })
                     .size_full(),
                 )
-                .child(commit_node(
-                    row.lane,
-                    is_merge,
-                    display_text(commit.author.initials.clone()),
-                )),
+                .child(if stash {
+                    div()
+                        .absolute()
+                        .left(px(lane_center(row.lane) - 8.))
+                        .top(px(ROW_HEIGHT / 2. - 7.))
+                        .w(px(16.))
+                        .h(px(14.))
+                        .rounded_sm()
+                        .bg(rgb(PANEL))
+                        .border_2()
+                        .border_color(lane_color(row.lane))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .w(px(7.))
+                                .h(px(2.))
+                                .bg(lane_color(row.lane)),
+                        )
+                } else {
+                    commit_node(
+                        row.lane,
+                        is_merge,
+                        display_text(commit.author.initials.clone()),
+                    )
+                }),
         )
         .when(id_width > px(0.), |row| {
             row.child(

@@ -63,6 +63,51 @@ pub(crate) fn read_history_at(
     parse_page(&output, limit)
 }
 
+// Stash index and untracked parents describe stored data. In the history view,
+// connect each stash only to the commit on which it was created.
+pub(crate) fn read_checkout_history(
+    root: &Path,
+    revision: Option<&str>,
+    limit: usize,
+) -> Result<HistoryPage, MetadataError> {
+    let mut page = read_history_at(root, revision, limit)?;
+    let Some(git) = find_git() else {
+        return Ok(page);
+    };
+    const STASH_LIMIT: usize = 64;
+    let stashes = read_metadata(
+        command(&git, root).args([
+            "stash",
+            "list",
+            "--no-show-signature",
+            "--no-notes",
+            "--format=%H%x00%P%x00%an%x00%s",
+            "-z",
+            "-n64",
+        ]),
+        MAX_OUTPUT_BYTES,
+    )
+    .and_then(|output| parse_page(&output, STASH_LIMIT));
+    if let Ok(stashes) = stashes {
+        let mut ids: std::collections::HashSet<_> = page
+            .commits
+            .iter()
+            .map(|commit| commit.id.clone())
+            .collect();
+        let mut rows = stashes
+            .commits
+            .into_iter()
+            .filter_map(|mut stash| {
+                stash.parents.truncate(1);
+                ids.insert(stash.id.clone()).then_some(stash)
+            })
+            .collect::<Vec<_>>();
+        rows.append(&mut page.commits);
+        page.commits = rows;
+    }
+    Ok(page)
+}
+
 fn parse_page(output: &[u8], limit: usize) -> Result<HistoryPage, MetadataError> {
     let mut commits = Vec::new();
     if !output.is_empty() {
