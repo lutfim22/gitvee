@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 #[derive(Clone)]
 pub(crate) struct Conflict {
@@ -120,6 +120,119 @@ pub(crate) struct Draft {
     pub regions: Vec<Region>,
 }
 
+fn source_rows(
+    source: &str,
+    original: &str,
+    blocks: &[Block],
+    side: usize,
+    line_counts: &HashMap<&str, usize>,
+) -> Vec<Option<Range<usize>>> {
+    let lines: Vec<_> = source.lines().collect();
+    let mut positions = HashMap::<_, Vec<_>>::new();
+    for (row, &line) in lines.iter().enumerate() {
+        positions.entry(line).or_default().push(row);
+    }
+
+    // Only unmarked lines that occur once in both versions can anchor a block.
+    // Discard anchors that moved relative to one another during the merge.
+    let mut anchors = Vec::new();
+    let mut byte = 0;
+    let mut remaining = blocks.iter().peekable();
+    for raw in original.split_inclusive('\n') {
+        if remaining
+            .peek()
+            .is_some_and(|block| block.range.end <= byte)
+        {
+            remaining.next();
+        }
+        let line = raw.lines().next().unwrap_or_default();
+        if remaining
+            .peek()
+            .is_none_or(|block| byte < block.range.start)
+            && line_counts.get(line) == Some(&1)
+            && let Some([row]) = positions.get(line).map(Vec::as_slice)
+        {
+            anchors.push((byte, *row));
+        }
+        byte += raw.len();
+    }
+    let mut next = lines.len();
+    let mut ordered = vec![true; anchors.len()];
+    for ((_, row), valid) in anchors.iter().zip(&mut ordered).rev() {
+        *valid = *row < next;
+        next = next.min(*row);
+    }
+    let mut previous = 0;
+    let anchors: Vec<_> = anchors
+        .into_iter()
+        .zip(ordered)
+        .filter_map(|((byte, row), valid)| {
+            let in_order = row >= previous && valid;
+            previous = previous.max(row + 1);
+            in_order.then_some((byte, row))
+        })
+        .collect();
+
+    let mut rows: Vec<_> = blocks
+        .iter()
+        .map(|block| {
+            let next = anchors.partition_point(|(byte, _)| *byte < block.range.start);
+            let start = if next == 0 {
+                0
+            } else {
+                anchors[next - 1].1 + 1
+            };
+            let end = anchors.get(next).map_or(lines.len(), |(_, row)| *row);
+            let alternative = [&block.left, &block.right][side];
+            let alternative: Vec<_> = original[alternative.clone()].lines().collect();
+            if alternative.is_empty() {
+                return (start == end).then_some(start..start);
+            }
+
+            // Start with the rarest line so repeated indentation or braces
+            // do not make us compare the entire block at every source line.
+            let (pivot, candidates) = alternative
+                .iter()
+                .enumerate()
+                .map(|(i, line)| (i, positions.get(line).map_or(&[][..], Vec::as_slice)))
+                .min_by_key(|(_, matches)| matches.len())?;
+            let last = end.checked_sub(alternative.len())?;
+            if start > last {
+                return None;
+            }
+            let from = candidates.partition_point(|&row| row < start + pivot);
+            let to = candidates.partition_point(|&row| row <= last + pivot);
+            let mut matches = candidates[from..to]
+                .iter()
+                .map(|row| row - pivot..row - pivot + alternative.len())
+                .filter(|range| lines[range.clone()] == alternative);
+            let unique = matches.next()?;
+            matches.next().is_none().then_some(unique)
+        })
+        .collect();
+
+    // Two blocks must not claim the same source lines or appear out of order.
+    let mut previous_end = 0;
+    let mut next_start = lines.len();
+    let mut ordered = vec![true; rows.len()];
+    for (range, valid) in rows.iter().zip(&mut ordered).rev() {
+        if let Some(range) = range {
+            *valid = range.end <= next_start;
+            next_start = next_start.min(range.start);
+        }
+    }
+    for (range, valid) in rows.iter_mut().zip(ordered) {
+        if let Some(found) = range {
+            let in_order = found.start >= previous_end && valid;
+            previous_end = previous_end.max(found.end);
+            if !in_order {
+                *range = None;
+            }
+        }
+    }
+    rows
+}
+
 impl Draft {
     pub fn from_conflict(conflict: &Conflict) -> Self {
         let original = &conflict.original;
@@ -127,38 +240,30 @@ impl Draft {
             text: String::new(),
             regions: Vec::new(),
         };
+        let blocks = blocks(original);
+        if blocks.is_empty() {
+            draft.text.clone_from(original);
+            return draft;
+        }
         let mut previous = 0;
-        let source = [1, 2].map(|index| {
-            conflict.sides[index]
-                .as_deref()
-                .unwrap_or_default()
-                .replace("\r\n", "\n")
+        let mut line_counts = HashMap::new();
+        for line in original.lines() {
+            *line_counts.entry(line).or_default() += 1;
+        }
+        let [left_rows, right_rows] = [0, 1].map(|side| {
+            conflict.sides[side + 1].as_deref().map_or_else(
+                || vec![None; blocks.len()],
+                |source| source_rows(source, original, &blocks, side, &line_counts),
+            )
         });
-        let mut search = [0; 2];
-        for block in blocks(original) {
+        for ((block, left), right) in blocks.into_iter().zip(left_rows).zip(right_rows) {
             draft.text.push_str(&original[previous..block.range.start]);
             let start = draft.text.len();
             let alternatives = [
                 original[block.left].to_owned(),
                 original[block.right].to_owned(),
             ];
-            let mut source_rows = [None, None];
-            for (index, alternative) in alternatives.iter().enumerate() {
-                let normalized = alternative.replace("\r\n", "\n");
-                if normalized.is_empty() {
-                    let position = line_at(&source[index], search[index]);
-                    source_rows[index] = Some(position..position);
-                } else if let Some(offset) = source[index][search[index]..]
-                    .match_indices(&normalized)
-                    .map(|(offset, _)| search[index] + offset)
-                    .find(|&offset| offset == 0 || source[index].as_bytes()[offset - 1] == b'\n')
-                {
-                    let row = line_at(&source[index], offset);
-                    let end = offset + normalized.len();
-                    search[index] = end;
-                    source_rows[index] = Some(row..row + normalized.lines().count());
-                }
-            }
+            let source_rows = [left, right];
             let verified = source_rows.iter().all(Option::is_some);
             let initial = if verified {
                 block
@@ -272,6 +377,61 @@ pub(crate) fn line_at(text: &str, byte: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_repeated_context_to_the_conflict_and_keeps_unequal_source_rows() {
+        let conflict = Conflict {
+            original: "fn first() {\n    value = 1;\n}\nfn second() {\n<<<<<<< HEAD\n    value = 1;\n=======\n    value = 2;\n    audit();\n>>>>>>> topic\n}\n".into(),
+            sides: [
+                None,
+                Some("fn first() {\r\n    value = 1;\r\n}\r\nfn second() {\r\n    value = 1;\r\n}\r\n".into()),
+                Some("fn first() {\n    value = 1;\n}\n// Right-only context before the conflict\nfn second() {\n    value = 2;\n    audit();\n}\n".into()),
+            ],
+            labels: Default::default(),
+            unsupported: None,
+        };
+        let mut draft = Draft::from_conflict(&conflict);
+        assert_eq!(draft.regions[0].source_rows, [Some(4..5), Some(5..7)]);
+        draft.toggle(0, 1);
+        assert_eq!(
+            draft.text,
+            "fn first() {\n    value = 1;\n}\nfn second() {\n    value = 2;\n    audit();\n}\n"
+        );
+    }
+
+    #[test]
+    fn preserves_the_marked_block_when_sources_cannot_be_aligned_uniquely() {
+        let conflict = Conflict {
+            original: "<<<<<<< HEAD\nsame\n=======\nother\n>>>>>>> topic\n".into(),
+            sides: [None, Some("same\nsame\n".into()), Some("other\n".into())],
+            labels: Default::default(),
+            unsupported: None,
+        };
+        let mut draft = Draft::from_conflict(&conflict);
+        assert_eq!(draft.regions[0].source_rows, [None, Some(0..1)]);
+        draft.toggle(0, 1);
+        assert_eq!(draft.text, conflict.original);
+        assert_eq!(draft.unresolved(), 1);
+    }
+
+    #[test]
+    fn aligns_an_empty_alternative_at_the_gap_between_context_lines() {
+        let conflict = Conflict {
+            original: "start\n<<<<<<< HEAD\n=======\ninserted\n>>>>>>> topic\nend\n".into(),
+            sides: [
+                None,
+                Some("start\nend\n".into()),
+                Some("start\ninserted\nend\n".into()),
+            ],
+            labels: Default::default(),
+            unsupported: None,
+        };
+        let mut draft = Draft::from_conflict(&conflict);
+        assert_eq!(draft.regions[0].source_rows, [Some(1..1), Some(1..2)]);
+        draft.toggle(0, 0);
+        assert_eq!(draft.text, "start\nend\n");
+        assert_eq!(draft.unresolved(), 0);
+    }
 
     #[test]
     fn reversible_choices_preserve_manual_context_and_other_regions() {
