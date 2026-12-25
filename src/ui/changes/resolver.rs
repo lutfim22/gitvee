@@ -341,113 +341,126 @@ impl Resolver {
                 uniform_list("conflict-source-lines", rows.max(1), move |range, _, _| {
                     range
                         .map(|row| {
-                            div().flex().h(px(25.)).children((0..2).map(|side| {
-                                let index = offsets[side] + row;
-                                let active = ranges[side].as_ref().is_some_and(|range| {
-                                    range.contains(&index) || range.is_empty() && row == 0
-                                });
-                                let first = ranges[side].as_ref().is_some_and(|range| {
-                                    index == range.start || range.is_empty() && row == 0
-                                });
-                                let tint = if side == 0 { 0x274658 } else { 0x504331 };
-                                let accent = if side == 0 { 0xa4ddeb } else { 0xf3ce9d };
-                                let view = view.clone();
-                                let line = sources[side].get(index);
-                                div()
-                                    .w(gpui::relative(0.5))
-                                    .flex_shrink_0()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .bg(rgb(if active { tint } else { 0x16212c }))
-                                    .border_r_1()
-                                    .border_color(rgb(0x354555))
-                                    .child(div().w(px(24.)).flex_shrink_0().children(
-                                        (enabled && first).then(|| {
-                                            let checked = choices[side];
-                                            let key_view = view.clone();
-                                            let label = if side == 0 {
-                                                "Include left block"
-                                            } else {
-                                                "Include right block"
-                                            };
-                                            div()
-                                                .id(("include-side", side))
-                                                .role(gpui::Role::CheckBox)
-                                                .aria_label(format!(
-                                                    "{label}, {}",
-                                                    if checked { "checked" } else { "unchecked" }
-                                                ))
-                                                .tab_stop(true)
-                                                .cursor_pointer()
-                                                .w_full()
-                                                .h(px(25.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .focus_visible(|style| style.bg(rgb(0x324f65)))
-                                                .child(
-                                                    div()
-                                                        .size(px(13.))
-                                                        .rounded_sm()
-                                                        .border_1()
-                                                        .border_color(rgb(accent))
-                                                        .when(checked, |mark| {
-                                                            mark.bg(rgb(accent))
-                                                                .text_color(rgb(0x10202c))
-                                                                .text_size(px(11.))
-                                                                .text_center()
-                                                                .child("✓")
-                                                        }),
-                                                )
-                                                .on_key_down(move |event, window, cx| {
-                                                    if matches!(
-                                                        event.keystroke.key.as_str(),
-                                                        "space" | "enter"
-                                                    ) {
-                                                        let _ = key_view.update(cx, |view, cx| {
-                                                            view.toggle(side, cx)
-                                                        });
-                                                        window.prevent_default();
-                                                        cx.stop_propagation();
-                                                    }
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = view.update(cx, |view, cx| {
-                                                        view.toggle(side, cx)
-                                                    });
-                                                })
-                                        }),
-                                    ))
-                                    .child(
-                                        div()
-                                            .w(px(20.))
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(rgb(0x93aaba))
-                                            .children(line.map(|_| (index + 1).to_string())),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(super::super::MONOSPACE_FONT)
-                                            .text_size(px(11.))
-                                            .children(line.map(|line| {
-                                                if syntax && line.len() < 250 {
-                                                    super::super::diff::highlight(line)
-                                                        .into_any_element()
+                            div()
+                                .w_full()
+                                .flex()
+                                .h(px(25.))
+                                .children((0..2).map(|side| {
+                                    let index = offsets[side] + row;
+                                    let active = ranges[side].as_ref().is_some_and(|range| {
+                                        range.contains(&index) || range.is_empty() && row == 0
+                                    });
+                                    let first = ranges[side].as_ref().is_some_and(|range| {
+                                        index == range.start || range.is_empty() && row == 0
+                                    });
+                                    let tint = if side == 0 { 0x274658 } else { 0x504331 };
+                                    let accent = if side == 0 { 0xa4ddeb } else { 0xf3ce9d };
+                                    let view = view.clone();
+                                    let line = sources[side].get(index);
+                                    div()
+                                        .id(("conflict-source-row", side * rows.max(1) + row))
+                                        .w(gpui::relative(0.5))
+                                        .flex_shrink_0()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .bg(rgb(if active { tint } else { 0x16212c }))
+                                        .border_r_1()
+                                        .border_color(rgb(0x354555))
+                                        .when(enabled && first, |cell| {
+                                            let view = view.clone();
+                                            cell.cursor_pointer().on_click(move |_, _, cx| {
+                                                let _ = view
+                                                    .update(cx, |view, cx| view.toggle(side, cx));
+                                            })
+                                        })
+                                        .child(div().w(px(24.)).flex_shrink_0().children(
+                                            (enabled && first).then(|| {
+                                                let checked = choices[side];
+                                                let key_view = view.clone();
+                                                let label = if side == 0 {
+                                                    "Include left block"
                                                 } else {
-                                                    div().child(line.clone()).into_any_element()
-                                                }
-                                            })),
-                                    )
-                            }))
+                                                    "Include right block"
+                                                };
+                                                div()
+                                                    .id(("include-side", side))
+                                                    .role(gpui::Role::CheckBox)
+                                                    .aria_label(format!(
+                                                        "{label}, {}",
+                                                        if checked {
+                                                            "checked"
+                                                        } else {
+                                                            "unchecked"
+                                                        }
+                                                    ))
+                                                    .tab_stop(true)
+                                                    .cursor_pointer()
+                                                    .w_full()
+                                                    .h(px(25.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .focus_visible(|style| style.bg(rgb(0x324f65)))
+                                                    .child(
+                                                        div()
+                                                            .size(px(13.))
+                                                            .rounded_sm()
+                                                            .border_1()
+                                                            .border_color(rgb(accent))
+                                                            .when(checked, |mark| {
+                                                                mark.bg(rgb(accent))
+                                                                    .text_color(rgb(0x10202c))
+                                                                    .text_size(px(11.))
+                                                                    .text_center()
+                                                                    .child("✓")
+                                                            }),
+                                                    )
+                                                    .on_key_down(move |event, window, cx| {
+                                                        if matches!(
+                                                            event.keystroke.key.as_str(),
+                                                            "space" | "enter"
+                                                        ) {
+                                                            let _ = key_view
+                                                                .update(cx, |view, cx| {
+                                                                    view.toggle(side, cx)
+                                                                });
+                                                            window.prevent_default();
+                                                            cx.stop_propagation();
+                                                        }
+                                                    })
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .w(px(20.))
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(rgb(0x93aaba))
+                                                .children(line.map(|_| (index + 1).to_string())),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(super::super::MONOSPACE_FONT)
+                                                .text_size(px(11.))
+                                                .children(line.map(|line| {
+                                                    if syntax && line.len() < 250 {
+                                                        super::super::diff::highlight(line)
+                                                            .into_any_element()
+                                                    } else {
+                                                        div().child(line.clone()).into_any_element()
+                                                    }
+                                                })),
+                                        )
+                                }))
                         })
                         .collect()
                 })
+                .w_full()
                 .track_scroll(&self.source_scroll)
                 .flex_1()
                 .min_h_0(),
