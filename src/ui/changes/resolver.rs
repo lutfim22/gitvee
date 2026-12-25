@@ -287,8 +287,17 @@ impl Resolver {
                 .as_ref()
                 .map_or(0, |range| range.start.saturating_sub(2))
         });
+        let gaps = ranges.each_ref().map(|range| {
+            range
+                .as_ref()
+                .filter(|range| range.is_empty())
+                .map(|range| range.start)
+        });
         let rows = (0..2)
-            .map(|side| sources[side].len().saturating_sub(offsets[side]))
+            .map(|side| {
+                sources[side].len().saturating_sub(offsets[side])
+                    + usize::from(gaps[side].is_some())
+            })
             .max()
             .unwrap_or(0);
         let syntax = super::super::diff::syntax_path(&self.path);
@@ -346,17 +355,22 @@ impl Resolver {
                                 .flex()
                                 .h(px(25.))
                                 .children((0..2).map(|side| {
-                                    let index = offsets[side] + row;
-                                    let active = ranges[side].as_ref().is_some_and(|range| {
-                                        range.contains(&index) || range.is_empty() && row == 0
-                                    });
-                                    let first = ranges[side].as_ref().is_some_and(|range| {
-                                        index == range.start || range.is_empty() && row == 0
-                                    });
+                                    let position = offsets[side] + row;
+                                    let gap = gaps[side] == Some(position);
+                                    let index = position
+                                        - usize::from(gaps[side].is_some_and(|gap| position > gap));
+                                    let active = gap
+                                        || ranges[side]
+                                            .as_ref()
+                                            .is_some_and(|range| range.contains(&index));
+                                    let first = gap
+                                        || ranges[side].as_ref().is_some_and(|range| {
+                                            !range.is_empty() && index == range.start
+                                        });
                                     let tint = if side == 0 { 0x274658 } else { 0x504331 };
                                     let accent = if side == 0 { 0xa4ddeb } else { 0xf3ce9d };
                                     let view = view.clone();
-                                    let line = sources[side].get(index);
+                                    let line = if gap { None } else { sources[side].get(index) };
                                     div()
                                         .id(("conflict-source-row", side * rows.max(1) + row))
                                         .w(gpui::relative(0.5))
@@ -447,6 +461,7 @@ impl Resolver {
                                                 .truncate()
                                                 .font_family(super::super::MONOSPACE_FONT)
                                                 .text_size(px(11.))
+                                                .when(gap, |cell| cell.child("Empty block"))
                                                 .children(line.map(|line| {
                                                     if syntax && line.len() < 250 {
                                                         super::super::diff::highlight(line)
@@ -495,7 +510,17 @@ impl Render for Resolver {
             .document
             .unsupported
             .map(str::to_owned)
-            .unwrap_or_else(|| self.message.clone());
+            .unwrap_or_else(|| {
+                if self.message.is_empty()
+                    && region.is_some_and(|region| {
+                        !region.manual && region.source_rows.iter().any(Option::is_none)
+                    })
+                {
+                    "Could not locate this block in both sources. Resolve it in Output.".into()
+                } else {
+                    self.message.clone()
+                }
+            });
         let editor = div()
             .id("conflict-editor")
             .size_full()

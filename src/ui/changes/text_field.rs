@@ -1,6 +1,7 @@
 use gpui::{
     Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, IntoElement, Pixels,
-    Point, Render, UTF16Selection, Window, canvas, div, prelude::*, px, rgb,
+    Point, Render, StyledText, TextLayout, UTF16Selection, Window, canvas, div, fill, point,
+    prelude::*, px, rgb, size,
 };
 use std::ops::Range;
 
@@ -12,6 +13,7 @@ pub(super) struct TextField {
     marked: Option<Range<usize>>,
     multiline: bool,
     highlighted_lines: Option<Range<usize>>,
+    layout: Option<TextLayout>,
 }
 
 impl TextField {
@@ -25,6 +27,7 @@ impl TextField {
             marked: None,
             multiline: false,
             highlighted_lines: None,
+            layout: None,
         }
     }
 
@@ -38,6 +41,7 @@ impl TextField {
         let end = self.value.encode_utf16().count();
         self.selection = end..end;
         self.marked = None;
+        self.layout = None;
         cx.notify();
     }
 
@@ -57,6 +61,14 @@ impl TextField {
         self.value.len()
     }
 
+    fn offset_at_point(&self, position: Point<Pixels>) -> Option<usize> {
+        let layout = self.layout.as_ref()?;
+        let byte = layout
+            .index_for_position(position)
+            .unwrap_or_else(|byte| byte);
+        Some(utf16_at_byte(&self.value, byte))
+    }
+
     fn insert(&mut self, range: Option<Range<usize>>, text: &str) -> Option<Range<usize>> {
         let target = range
             .or_else(|| self.marked.clone())
@@ -74,8 +86,17 @@ impl TextField {
         let finish = offset + text.encode_utf16().count();
         self.selection = finish..finish;
         self.marked = None;
+        self.layout = None;
         Some(offset..finish)
     }
+}
+
+fn utf16_at_byte(text: &str, byte: usize) -> usize {
+    let mut byte = text.floor_char_boundary(byte.min(text.len()));
+    if byte > 0 && text.as_bytes().get(byte - 1..byte + 1) == Some(b"\r\n") {
+        byte -= 1;
+    }
+    text[..byte].encode_utf16().count()
 }
 
 impl EntityInputHandler for TextField {
@@ -144,20 +165,28 @@ impl EntityInputHandler for TextField {
     }
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         bounds: Bounds<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(bounds)
+        let Some(layout) = &self.layout else {
+            return Some(bounds);
+        };
+        let start = layout.position_for_index(self.byte(range.start))?;
+        let width = layout
+            .position_for_index(self.byte(range.end))
+            .filter(|end| end.y == start.y)
+            .map_or(px(1.), |end| (end.x - start.x).max(px(1.)));
+        Some(Bounds::new(start, size(width, layout.line_height())))
     }
     fn character_index_for_point(
         &mut self,
-        _: Point<Pixels>,
+        position: Point<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.value.encode_utf16().count())
+        self.offset_at_point(position)
     }
 }
 
@@ -169,11 +198,14 @@ impl Render for TextField {
         let at = self.byte(self.selection.end);
         let text = if !focused && self.value.is_empty() {
             self.label.into()
-        } else if focused {
-            format!("{}│{}", &self.value[..at], &self.value[at..])
+        } else if self.value.is_empty() {
+            " ".into()
         } else {
             self.value.clone()
         };
+        let text = StyledText::new(text);
+        let layout = text.layout().clone();
+        self.layout = Some(layout.clone());
         div()
             .id("operation-value")
             .role(gpui::Role::TextInput)
@@ -186,10 +218,18 @@ impl Render for TextField {
             .bg(rgb(0x10161d))
             .border_1()
             .border_color(rgb(if focused { 0x79b8ff } else { 0x354555 }))
-            .on_mouse_down(gpui::MouseButton::Left, {
-                let focus = focus.clone();
-                move |_, window, cx| focus.focus(window, cx)
-            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|field, event: &gpui::MouseDownEvent, window, cx| {
+                    if let Some(offset) = field.offset_at_point(event.position) {
+                        field.selection = offset..offset;
+                        field.marked = None;
+                        window.notify_text_selection_changed(&field.focus);
+                    }
+                    field.focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
             .on_key_down(
                 cx.listener(|field, event: &gpui::KeyDownEvent, window, cx| {
                     let k = &event.keystroke;
@@ -264,16 +304,37 @@ impl Render for TextField {
                     .line_height(px(20.))
                     .whitespace_nowrap()
             })
-            .child(div().relative().child(text))
+            .child(text)
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
-                        window.handle_input(&focus, ElementInputHandler::new(bounds, input), cx)
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, input), cx);
+                        if focused && let Some(caret) = layout.position_for_index(at) {
+                            let origin = caret + point(px(0.), px(2.));
+                            let size = size(px(1.5), (layout.line_height() - px(4.)).max(px(1.)));
+                            window.paint_quad(fill(Bounds::new(origin, size), rgb(0xddebf7)));
+                        }
                     },
                 )
                 .absolute()
                 .inset_0(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utf16_at_byte;
+
+    #[test]
+    fn pointer_offsets_use_utf16_and_do_not_split_crlf() {
+        let text = "é😀\r\nline";
+        assert_eq!(utf16_at_byte(text, 2), 1);
+        assert_eq!(utf16_at_byte(text, 4), 1);
+        assert_eq!(utf16_at_byte(text, 6), 3);
+        assert_eq!(utf16_at_byte(text, 7), 3);
+        assert_eq!(utf16_at_byte(text, 8), 5);
+        assert_eq!(utf16_at_byte(text, usize::MAX), 9);
     }
 }
