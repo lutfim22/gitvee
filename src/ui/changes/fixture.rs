@@ -1,4 +1,7 @@
-use crate::domain::operations::{Action, Area, FileChange, InProgress, Request, Status};
+use crate::domain::operations::{
+    Action, Area, FileChange, InProgress, RebaseProgress, Request, Status,
+};
+use crate::domain::rebase::{Action as Replay, Plan};
 use crate::editor::{Change, DiffLine};
 use crate::{
     domain::{Reference, ReferenceKind, References},
@@ -16,12 +19,21 @@ pub(in crate::ui) struct FixtureChange {
 }
 
 // The practice checkout owns both the working tree and the history it changes.
+struct FixtureRebase {
+    plan: Plan,
+    before: Status,
+    next_before: u64,
+    position: usize,
+    conflict: Option<usize>,
+}
+
 pub(in crate::ui) struct Practice {
     pub state: Status,
     branches: BTreeMap<String, String>,
     tags: BTreeMap<String, String>,
     commits: Vec<Commit>,
     merge_parent: Option<usize>,
+    rebase: Option<FixtureRebase>,
     stashes: Vec<(Commit, Vec<FileChange>)>,
     snapshots: BTreeMap<usize, FixtureChange>,
     next: u64,
@@ -68,6 +80,7 @@ impl Default for Practice {
             tags: BTreeMap::new(),
             commits: synthetic_commits(128),
             merge_parent: None,
+            rebase: None,
             layout_index: None,
             layout_head: 0,
             resolutions: BTreeMap::new(),
@@ -220,6 +233,7 @@ impl Practice {
             next: 1,
             remote_branches: BTreeMap::new(),
             merge_parent: None,
+            rebase: None,
             layout_index: None,
             layout_head: 0,
             resolutions: BTreeMap::new(),
@@ -482,6 +496,127 @@ impl Practice {
         self.state.head = Some(id);
         Ok(())
     }
+    pub fn start_rebase(&mut self, plan: Plan) -> Result<(), &'static str> {
+        plan.validate()?;
+        let current = self.rebase_plan(&plan.base)?;
+        if plan.branch != current.branch
+            || plan.tip != current.tip
+            || plan.steps().len() != current.steps().len()
+        {
+            return Err("The practice checkout changed. Review the plan again.");
+        }
+        if self.commits.len() + plan.steps().len() >= 512 {
+            return Err("Reload the preview to reset its practice history.");
+        }
+        let conflict = plan
+            .steps()
+            .windows(2)
+            .position(|pair| pair[0].commit.id > pair[1].commit.id)
+            .filter(|&index| plan.steps()[index].action != Replay::Drop);
+        let before = self.state.clone();
+        self.state.head = Some(plan.base.clone());
+        self.state.branch = None;
+        self.advance_rebase(FixtureRebase {
+            plan,
+            before,
+            next_before: self.next,
+            position: 0,
+            conflict,
+        })
+    }
+
+    fn pause_rebase(&mut self, run: FixtureRebase, editing: bool) {
+        let index = run.position;
+        self.state.operation = Some(InProgress::Rebase);
+        self.state.rebase = Some(RebaseProgress {
+            branch: run.plan.branch.clone(),
+            base: run.plan.base.clone(),
+            original_tip: run.plan.tip.clone(),
+            commit: run.plan.steps()[index].commit.id.clone(),
+            step: index + 1,
+            total: run.plan.steps().len(),
+            editing,
+            sequence: Vec::new(),
+        });
+        self.rebase = Some(run);
+    }
+
+    fn replay_step(&mut self, run: &FixtureRebase) -> Result<(), &'static str> {
+        let step = &run.plan.steps()[run.position];
+        let combine = step.action.combines() && self.state.head.as_deref() != Some(&run.plan.base);
+        if step.action != Replay::Drop {
+            let previous = self.state.head.as_deref().and_then(commit_number);
+            let previous = previous
+                .and_then(|id| self.snapshots.get(&id))
+                .map(|commit| &commit.message);
+            let message = match (step.action, previous, combine) {
+                (Replay::Fixup, Some(prior), true) => prior.clone(),
+                (Replay::Squash, Some(prior), true) => format!("{prior}\n\n{}", step.message()),
+                _ => step.message().to_owned(),
+            };
+            self.record(&message, combine, None)?;
+        }
+        self.state.files.clear();
+        self.resolutions.clear();
+        Ok(())
+    }
+
+    fn advance_rebase(&mut self, mut run: FixtureRebase) -> Result<(), &'static str> {
+        while let Some(step) = run.plan.steps().get(run.position) {
+            let editing = step.action == Replay::Edit;
+            if run.conflict == Some(run.position) {
+                self.state.files = vec![FileChange {
+                    path: b"src/layout.rs".to_vec(),
+                    area: Area::Conflict,
+                    code: 'U',
+                }];
+                run.conflict = None;
+                self.pause_rebase(run, false);
+                return Ok(());
+            }
+            self.replay_step(&run)?;
+            if editing {
+                self.pause_rebase(run, true);
+                return Ok(());
+            }
+            run.position += 1;
+        }
+        self.state.branch = Some(run.plan.branch.clone());
+        if let Some(head) = &self.state.head {
+            self.branches.insert(run.plan.branch, head.clone());
+        }
+        self.state.rebase = None;
+        self.state.operation = None;
+        Ok(())
+    }
+
+    fn recover_rebase(&mut self, action: Action) -> Result<(), &'static str> {
+        let mut run = self
+            .rebase
+            .take()
+            .ok_or("Refresh the practice repository.")?;
+        let editing = self
+            .state
+            .rebase
+            .as_ref()
+            .is_some_and(|state| state.editing);
+        if action == Action::Abort {
+            self.state = run.before;
+            self.next = run.next_before;
+            self.commits.retain(|commit| commit.id < self.next as usize);
+            self.snapshots.retain(|&id, _| id < self.next as usize);
+            self.resolutions.clear();
+            return Ok(());
+        }
+        if action == Action::Continue && !editing {
+            self.replay_step(&run)?;
+        }
+        self.state.files.clear();
+        self.resolutions.clear();
+        run.position += 1;
+        self.advance_rebase(run)
+    }
+
     pub fn apply(&mut self, req: &Request) -> Result<(), &'static str> {
         use Action::*;
         let action = req.action;
@@ -637,7 +772,10 @@ impl Practice {
                     None,
                 )?;
             }
-            Abort | Continue => {
+            Abort | Continue | Skip => {
+                if self.state.rebase.is_some() {
+                    return self.recover_rebase(action);
+                }
                 if action == Continue {
                     let subject = match self.state.operation {
                         Some(InProgress::Merge) => "Merge fixture branch",
@@ -658,6 +796,19 @@ impl Practice {
         let mut doc = self.conflict_document(path);
         if let Some(saved) = self.resolutions.get(path) {
             doc.original = saved.clone();
+        }
+        if let Some(replay) = &self.state.rebase {
+            let head = self.state.head.as_deref().unwrap_or_default();
+            doc.labels = [
+                format!(
+                    "Stage 2 · Rebased result · {:0>6}",
+                    head.trim_start_matches('0')
+                ),
+                format!(
+                    "Stage 3 · Replay commit · {:0>6}",
+                    replay.commit.trim_start_matches('0')
+                ),
+            ];
         }
         doc
     }

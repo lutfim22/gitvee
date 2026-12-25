@@ -886,3 +886,279 @@ fn refuses_dirty_detached_busy_unrelated_and_merge_ranges() {
         "Choose an ancestor before the branch tip."
     );
 }
+
+mod rebase_execution {
+    use super::*;
+    use crate::domain::{
+        operations::{Action, InProgress, Request},
+        rebase::{Action as Replay, Plan},
+    };
+    use crate::git::operations::{execute, git, status};
+
+    fn commit(
+        fixture: &Fixture,
+        repo: &Path,
+        path: &str,
+        contents: Option<&str>,
+        subject: &str,
+    ) -> String {
+        if let Some(contents) = contents {
+            fs::write(repo.join(path), contents).unwrap();
+        } else {
+            fs::remove_file(repo.join(path)).unwrap();
+        }
+        fixture.git(repo, &["add", "--", path]);
+        fixture.git(repo, &["commit", "-m", subject]);
+        open_repository(repo).unwrap().revision.unwrap()
+    }
+
+    fn configure(fixture: &Fixture, repo: &Path) {
+        for (key, value) in [
+            ("user.name", "GitVee Tests"),
+            ("user.email", "gitvee@example.test"),
+            ("commit.gpgSign", "false"),
+            ("core.autocrlf", "false"),
+            ("rerere.enabled", "false"),
+        ] {
+            fixture.git(repo, &["config", key, value]);
+        }
+    }
+
+    fn request(action: Action) -> Request {
+        Request {
+            action,
+            argument: String::new(),
+            file: None,
+        }
+    }
+
+    fn run(repo: &Path, action: Action) {
+        execute(repo, &status(repo).unwrap(), &request(action)).unwrap();
+    }
+
+    #[test]
+    fn executes_reword_edit_squash_fixup_drop_and_reordering() {
+        let fixture = Fixture::new();
+        let repo = fixture.init();
+        configure(&fixture, &repo);
+        let base = commit(&fixture, &repo, "base", Some("base\n"), "base");
+        fixture.git(&repo, &["switch", "-c", "topic"]);
+        for path in ["pick", "edit", "combine", "fix", "omit", "move"] {
+            commit(&fixture, &repo, path, Some(path), path);
+        }
+        let original_tip = status(&repo).unwrap().head.unwrap();
+        let mut plan = rebase::read_plan(&repo, &base).unwrap();
+        plan.move_step(5, -5);
+        plan.set_action(0, Replay::Reword);
+        plan.set_message(0, "Moved to the front\n\nReworded body.".into());
+        plan.set_action(2, Replay::Edit);
+        plan.set_action(3, Replay::Squash);
+        plan.set_action(4, Replay::Fixup);
+        plan.set_action(5, Replay::Drop);
+        rebase::start(&repo, &plan).unwrap();
+
+        let paused = status(&repo).unwrap();
+        assert_eq!(paused.operation, Some(InProgress::Rebase));
+        let progress = paused.rebase.as_ref().unwrap();
+        assert!(progress.editing);
+        assert_eq!(progress.step, 3);
+        assert_eq!(progress.original_tip, original_tip);
+        assert_eq!(progress.branch, "topic");
+        assert!(!Action::Skip.available(&paused));
+        fs::write(repo.join("edit"), "amended contents\n").unwrap();
+        let state = status(&repo).unwrap();
+        let file = state
+            .files
+            .iter()
+            .find(|file| file.path == b"edit")
+            .unwrap()
+            .clone();
+        execute(
+            &repo,
+            &state,
+            &Request {
+                file: Some(file),
+                ..request(Action::Stage)
+            },
+        )
+        .unwrap();
+        assert!(!Action::Continue.available(&status(&repo).unwrap()));
+        execute(
+            &repo,
+            &status(&repo).unwrap(),
+            &Request {
+                argument: "Amended during Edit".into(),
+                ..request(Action::Amend)
+            },
+        )
+        .unwrap();
+        run(&repo, Action::Continue);
+
+        let finished = status(&repo).unwrap();
+        assert!(finished.files.is_empty() && finished.operation.is_none());
+        assert_eq!(finished.branch.as_deref(), Some("topic"));
+        assert_ne!(finished.head.as_deref(), Some(original_tip.as_str()));
+        let result = rebase::read_plan(&repo, &base).unwrap();
+        assert_eq!(result.steps().len(), 3);
+        assert_eq!(
+            result.steps()[0].message(),
+            "Moved to the front\n\nReworded body.\n"
+        );
+        assert_eq!(result.steps()[1].subject(), "pick");
+        let squashed = result.steps()[2].message();
+        assert!(squashed.starts_with("Amended during Edit") && squashed.contains("combine"));
+        assert!(!squashed.lines().any(|line| line == "fix"));
+        assert!(!repo.join("omit").exists());
+        assert_eq!(
+            fs::read_to_string(repo.join("edit")).unwrap(),
+            "amended contents\n"
+        );
+        assert!(repo.join("fix").is_file() && repo.join("combine").is_file());
+    }
+
+    fn conflict_plan(fixture: &Fixture, repo: &Path, drop_first: bool) -> (String, String, Plan) {
+        configure(fixture, repo);
+        let base = commit(fixture, repo, "layout", Some("base\n"), "base");
+        fixture.git(repo, &["switch", "-c", "topic"]);
+        commit(fixture, repo, "layout", Some("first\n"), "first change");
+        let tip = commit(fixture, repo, "layout", Some("second\n"), "second change");
+        let mut plan = rebase::read_plan(repo, &base).unwrap();
+        plan.move_step(1, -1);
+        if drop_first {
+            plan.set_action(1, Replay::Drop);
+        }
+        (base, tip, plan)
+    }
+
+    #[test]
+    fn resolves_rebase_conflicts_with_verified_source_labels_and_separate_staging() {
+        let fixture = Fixture::new();
+        let repo = fixture.init();
+        let (base, tip, mut plan) = conflict_plan(&fixture, &repo, true);
+        plan.set_action(0, Replay::Reword);
+        plan.set_message(0, "Resolved replay\n\nReviewed message.".into());
+        assert!(rebase::start(&repo, &plan).is_err());
+        let state = status(&repo).unwrap();
+        assert_eq!(state.operation, Some(InProgress::Rebase));
+        assert_eq!(state.rebase.as_ref().unwrap().commit, tip);
+        assert_eq!(state.head.as_deref(), Some(base.as_str()));
+        assert!(!Action::Continue.available(&state));
+        let conflict = crate::git::conflict::read(&repo, b"layout").unwrap();
+        assert_eq!(conflict.document.sides[1].as_deref(), Some("base\n"));
+        assert_eq!(conflict.document.sides[2].as_deref(), Some("second\n"));
+        assert_eq!(
+            conflict.document.labels[0],
+            format!("Stage 2 · Rebased result · {}", &base[..12])
+        );
+        assert_eq!(
+            conflict.document.labels[1],
+            format!("Stage 3 · Replay commit · {}", &tip[..12])
+        );
+        crate::git::conflict::save(&repo, &conflict, &conflict.document.original, "resolved\n")
+            .unwrap();
+        assert!(!Action::Continue.available(&status(&repo).unwrap()));
+        crate::git::conflict::stage(&repo, &conflict, "resolved\n", false).unwrap();
+        assert!(execute(&repo, &state, &request(Action::Continue)).is_err());
+        run(&repo, Action::Continue);
+        let result = rebase::read_plan(&repo, &base).unwrap();
+        assert_eq!(result.steps().len(), 1);
+        assert_eq!(
+            result.steps()[0].message(),
+            "Resolved replay\n\nReviewed message.\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("layout")).unwrap(),
+            "resolved\n"
+        );
+    }
+
+    #[test]
+    fn abort_restores_the_checkout_and_skip_discards_only_the_stopped_commit() {
+        let fixture = Fixture::new();
+        let repo = fixture.init();
+        let (base, tip, plan) = conflict_plan(&fixture, &repo, false);
+        assert!(rebase::start(&repo, &plan).is_err());
+        assert_eq!(status(&repo).unwrap().operation, Some(InProgress::Rebase));
+        run(&repo, Action::Abort);
+        let restored = status(&repo).unwrap();
+        assert_eq!(restored.branch.as_deref(), Some("topic"));
+        assert_eq!(restored.head.as_deref(), Some(tip.as_str()));
+        assert!(restored.files.is_empty() && restored.operation.is_none());
+        assert_eq!(fs::read_to_string(repo.join("layout")).unwrap(), "second\n");
+        assert!(rebase::start(&repo, &plan).is_err());
+        run(&repo, Action::Skip);
+        let remaining = rebase::read_plan(&repo, &base).unwrap();
+        assert_eq!(remaining.steps().len(), 1);
+        assert_eq!(remaining.steps()[0].subject(), "first change");
+        assert_eq!(fs::read_to_string(repo.join("layout")).unwrap(), "first\n");
+    }
+
+    #[test]
+    fn rejects_stale_or_overlapping_plans_and_leaves_external_rebase_external() {
+        let fixture = Fixture::new();
+        let repo = fixture.init();
+        let (base, tip, plan) = conflict_plan(&fixture, &repo, false);
+        fixture.git(&repo, &["switch", "main"]);
+        let main = commit(&fixture, &repo, "layout", Some("upstream\n"), "diverge");
+        assert!(rebase::start(&repo, &plan).is_err());
+        assert_eq!(status(&repo).unwrap().head.as_deref(), Some(main.as_str()));
+        fixture.git(&repo, &["switch", "topic"]);
+        let external = git(&repo)
+            .unwrap()
+            .env("GIT_SEQUENCE_EDITOR", ":")
+            .args(["rebase", "--interactive", &main])
+            .output()
+            .unwrap();
+        assert!(!external.status.success());
+        let state = status(&repo).unwrap();
+        assert_eq!(state.operation, Some(InProgress::External));
+        assert!(!Action::Abort.available(&state));
+        let conflict = crate::git::conflict::read(&repo, b"layout").unwrap();
+        assert_eq!(conflict.document.sides[1].as_deref(), Some("upstream\n"));
+        assert!(conflict.document.labels[0].ends_with(&main[..12]));
+        fixture.git(&repo, &["rebase", "--abort"]);
+        assert_eq!(status(&repo).unwrap().head.as_deref(), Some(tip.as_str()));
+        let deleted = commit(&fixture, &repo, "layout", None, "delete layout");
+        let plan = rebase::read_plan(&repo, &base).unwrap();
+        fs::write(repo.join(".git/info/exclude"), "/layout\n").unwrap();
+        fs::write(repo.join("layout"), "private local scratch\n").unwrap();
+        assert!(
+            rebase::start(&repo, &plan)
+                .unwrap_err()
+                .contains("ignored local path")
+        );
+        assert_eq!(
+            status(&repo).unwrap().head.as_deref(),
+            Some(deleted.as_str())
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("layout")).unwrap(),
+            "private local scratch\n"
+        );
+    }
+
+    #[test]
+    fn honours_the_pre_rebase_hook_before_rewriting_a_branch() {
+        let fixture = Fixture::new();
+        let repo = fixture.init();
+        configure(&fixture, &repo);
+        let base = commit(&fixture, &repo, "a", Some("base"), "base");
+        let tip = commit(&fixture, &repo, "b", Some("tip"), "tip");
+        let hook = repo.join(".git/hooks/pre-rebase");
+        fs::write(&hook, "#!/bin/sh\n: > hook-ran\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fixture.git(&repo, &["config", "core.hooksPath", ".git/hooks"]);
+        let mut plan = rebase::read_plan(&repo, &base).unwrap();
+        plan.set_action(0, Replay::Reword);
+        plan.set_message(0, "The hook should reject this rewrite".into());
+        assert!(rebase::start(&repo, &plan).is_err());
+        assert!(repo.join("hook-ran").is_file());
+        let stopped = status(&repo).unwrap();
+        assert_eq!(stopped.head.as_deref(), Some(tip.as_str()));
+        assert!(stopped.operation.is_none());
+    }
+}

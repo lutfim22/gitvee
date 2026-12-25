@@ -1,6 +1,6 @@
 use gpui::{
-    Context, Div, Entity, IntoElement, Render, ScrollStrategy, UniformListScrollHandle, Window,
-    div, prelude::*, px, rgb, uniform_list,
+    Context, Div, Entity, EventEmitter, IntoElement, Render, ScrollStrategy,
+    UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::domain::rebase::{Action, Plan};
@@ -18,9 +18,13 @@ pub(super) struct RebasePlanner {
     state: State,
     selected: usize,
     reviewing: bool,
+    confirming: bool,
     message: Entity<TextField>,
     scroll: UniformListScrollHandle,
 }
+
+pub(super) struct StartRebase(pub Plan);
+impl EventEmitter<StartRebase> for RebasePlanner {}
 
 impl RebasePlanner {
     fn new(state: State, cx: &mut Context<Self>) -> Self {
@@ -41,6 +45,7 @@ impl RebasePlanner {
             state,
             selected: 0,
             reviewing: false,
+            confirming: false,
             message,
             scroll: UniformListScrollHandle::new(),
         }
@@ -289,6 +294,12 @@ impl RebasePlanner {
                             .err()
                             .map(|error| div().text_sm().text_color(rgb(0xffc585)).child(error)),
                     )
+                    .when(self.confirming, |panel| {
+                        panel.child(div().text_sm().text_color(rgb(0xffc585)).child(format!(
+                            "Rewrite the local history of {} from the selected base?",
+                            plan.branch
+                        )))
+                    })
                     .child(
                         div()
                             .flex()
@@ -297,10 +308,35 @@ impl RebasePlanner {
                                 bar.child(control("edit-plan", "Edit plan").on_click(cx.listener(
                                     |view, _, _, cx| {
                                         view.reviewing = false;
+                                        view.confirming = false;
                                         view.sync_message(cx);
                                         cx.notify();
                                     },
                                 )))
+                                .when(self.confirming, |bar| {
+                                    bar.child(
+                                        control("confirm-rebase", "Confirm rebase")
+                                            .bg(rgb(0x655033))
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                if view.confirming
+                                                    && let State::Loaded(plan) = &view.state
+                                                    && plan.validate().is_ok()
+                                                {
+                                                    cx.emit(StartRebase(plan.clone()));
+                                                }
+                                            })),
+                                    )
+                                })
+                                .when(!self.confirming, |bar| {
+                                    bar.child(
+                                        control("start-rebase", "Start rebase")
+                                            .bg(rgb(0x305374))
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.confirming = true;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                             })
                             .when(!reviewing, |bar| {
                                 bar.child(control("reset-plan", "Reset plan").on_click(
