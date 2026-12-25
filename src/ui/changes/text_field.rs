@@ -11,6 +11,7 @@ pub(super) struct TextField {
     selection: Range<usize>,
     marked: Option<Range<usize>>,
     multiline: bool,
+    highlighted_lines: Option<Range<usize>>,
 }
 
 impl TextField {
@@ -23,6 +24,7 @@ impl TextField {
             selection: end..end,
             marked: None,
             multiline: false,
+            highlighted_lines: None,
         }
     }
 
@@ -36,6 +38,11 @@ impl TextField {
         let end = self.value.encode_utf16().count();
         self.selection = end..end;
         self.marked = None;
+        cx.notify();
+    }
+
+    pub fn highlight_lines(&mut self, lines: Option<Range<usize>>, cx: &mut Context<Self>) {
+        self.highlighted_lines = lines;
         cx.notify();
     }
 
@@ -242,10 +249,22 @@ impl Render for TextField {
                     cx.notify();
                 }),
             )
+            .children(self.highlighted_lines.as_ref().map(|lines| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(8. + lines.start as f32 * 20.))
+                    .h(px(lines.len().max(1) as f32 * 20.))
+                    .bg(rgb(0x28394e))
+            }))
             .when(self.multiline, |view| {
-                view.font_family(super::super::MONOSPACE_FONT).text_sm()
+                view.font_family(super::super::MONOSPACE_FONT)
+                    .text_sm()
+                    .line_height(px(20.))
+                    .whitespace_nowrap()
             })
-            .child(text)
+            .child(div().relative().child(text))
             .child(
                 canvas(
                     |_, _, _| (),

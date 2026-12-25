@@ -1,11 +1,11 @@
 use std::rc::Rc;
 
 use gpui::{
-    Context, Entity, EventEmitter, IntoElement, Render, Window, div, prelude::*, px, rgb,
-    uniform_list,
+    Context, Entity, EventEmitter, IntoElement, Render, ScrollHandle, Window, div, point,
+    prelude::*, px, rgb, uniform_list,
 };
 
-use crate::editor::conflict::{Choice, Conflict, blocks, choose, contains_markers};
+use crate::editor::conflict::{Conflict, Draft, Region, blocks, contains_markers, line_at};
 
 use super::{control, text_field::TextField};
 
@@ -24,6 +24,10 @@ pub(super) struct Resolver {
     source_lines: Rc<[Vec<String>; 2]>,
     draft: Entity<TextField>,
     saved: String,
+    model: Draft,
+    saved_draft: Draft,
+    output_scroll: ScrollHandle,
+    source_scroll: gpui::UniformListScrollHandle,
     saved_once: bool,
     busy: bool,
     message: String,
@@ -57,9 +61,18 @@ impl Resolver {
                 .collect()
         }));
         let saved = document.original.clone();
-        let draft = cx.new(|cx| TextField::new("Merge result", saved.clone(), cx).multiline());
-        cx.observe(&draft, |view, _, cx| {
-            view.confirm_markers = false;
+        let model = Draft::from_conflict(&document);
+        let draft = cx.new(|cx| TextField::new("Merge result", model.text.clone(), cx).multiline());
+
+        cx.observe(&draft, |view, input, cx| {
+            let value = &input.read(cx).value;
+            if value != &view.model.text {
+                view.model.edit(value.clone(), view.selected);
+                view.confirm_markers = false;
+                view.message.clear();
+                view.highlight(cx);
+            }
+
             cx.notify();
         })
         .detach();
@@ -69,6 +82,10 @@ impl Resolver {
             source_lines,
             draft,
             saved,
+            saved_draft: model.clone(),
+            model,
+            output_scroll: ScrollHandle::new(),
+            source_scroll: gpui::UniformListScrollHandle::new(),
             saved_once: false,
             busy: false,
             message: String::new(),
@@ -84,17 +101,24 @@ impl Resolver {
         }
     }
 
-    pub(super) fn can_leave(&self, cx: &gpui::App) -> bool {
-        !self.busy && self.draft.read(cx).value == self.saved
+    pub(super) fn can_leave(&self) -> bool {
+        !self.busy && self.model == self.saved_draft
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.document.unsupported.is_some() {
             return;
         }
-        let result = self.draft.read(cx).value.clone();
+        if self.model.unresolved() > 0 {
+            self.message = "Choose a side or edit the output for each conflict.".into();
+            cx.notify();
+            return;
+        }
+        let model = self.model.clone();
+        let result = model.text.clone();
         #[cfg(target_arch = "wasm32")]
         {
+            self.saved_draft = model;
             self.saved = result.clone();
             self.saved_once = true;
             self.message = "Saved to the practice working file.".into();
@@ -119,6 +143,7 @@ impl Resolver {
                     view.busy = false;
                     view.message = match outcome {
                         Ok(()) => {
+                            view.saved_draft = model;
                             view.saved = result;
                             view.saved_once = true;
                             "Saved to the working file.".into()
@@ -133,7 +158,7 @@ impl Resolver {
     }
 
     fn stage(&mut self, cx: &mut Context<Self>) {
-        if !self.can_leave(cx) || !self.saved_once {
+        if !self.can_leave() || !self.saved_once {
             return;
         }
         if !blocks(&self.saved).is_empty() {
@@ -178,7 +203,7 @@ impl Resolver {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn open_external(&mut self, cx: &mut Context<Self>) {
-        if !self.can_leave(cx) {
+        if !self.can_leave() {
             return;
         }
         if !self.confirm_external {
@@ -212,330 +237,357 @@ impl Resolver {
         .detach();
     }
 
-    fn pick(&mut self, choice: Choice, cx: &mut Context<Self>) {
-        let text = &self.draft.read(cx).value;
-        let conflicts = blocks(text);
-        let Some(block) = conflicts.get(self.selected.min(conflicts.len().saturating_sub(1)))
-        else {
-            return;
-        };
-        if !self.document.sides[1].as_ref().is_some_and(|side| {
-            side.contains(&text[block.left.clone()])
-                || side
-                    .replace("\r\n", "\n")
-                    .contains(&text[block.left.clone()].replace("\r\n", "\n"))
-        }) || !self.document.sides[2].as_ref().is_some_and(|side| {
-            side.contains(&text[block.right.clone()])
-                || side
-                    .replace("\r\n", "\n")
-                    .contains(&text[block.right.clone()].replace("\r\n", "\n"))
-        }) {
-            self.message =
-                "The marked text differs from the saved source versions. Edit the result directly."
-                    .into();
-            cx.notify();
-            return;
-        }
-        let result = choose(text, block, choice);
+    pub(super) fn busy(&self) -> bool {
+        self.busy
+    }
+
+    fn highlight(&self, cx: &mut Context<Self>) {
+        let lines = self.model.regions.get(self.selected).map(|region| {
+            let start = line_at(&self.model.text, region.output.start);
+            start
+                ..(start
+                    + self.model.text[region.output.clone()]
+                        .lines()
+                        .count()
+                        .max(1))
+        });
         self.draft
-            .update(cx, |draft, cx| draft.set_value(result, cx));
-        self.message.clear();
+            .update(cx, |draft, cx| draft.highlight_lines(lines, cx));
+    }
+
+    pub(super) fn navigate(&mut self, selected: usize, cx: &mut Context<Self>) {
+        self.selected = selected;
+        self.highlight(cx);
+        self.source_scroll
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        if let Some(region) = self.model.regions.get(selected) {
+            let line = line_at(&self.model.text, region.output.start);
+            self.output_scroll
+                .set_offset(point(px(0.), px(-(line.saturating_sub(2) as f32) * 20.)));
+        }
         cx.notify();
     }
 
-    fn sources(&self) -> impl IntoElement {
+    fn toggle(&mut self, side: usize, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.model.toggle(self.selected, side);
+        let text = self.model.text.clone();
+        self.draft.update(cx, |draft, cx| draft.set_value(text, cx));
+        self.navigate(self.selected, cx);
+        self.message.clear();
+    }
+
+    fn sources(&self, active: Option<&Region>, cx: &mut Context<Self>) -> impl IntoElement {
         let sources = self.source_lines.clone();
+        let ranges = active.map_or([None, None], |region| region.source_rows.clone());
+        let offsets = ranges.each_ref().map(|range| {
+            range
+                .as_ref()
+                .map_or(0, |range| range.start.saturating_sub(2))
+        });
+        let rows = (0..2)
+            .map(|side| sources[side].len().saturating_sub(offsets[side]))
+            .max()
+            .unwrap_or(0);
         let syntax = super::super::diff::syntax_path(&self.path);
-        let rows = sources[0].len().max(sources[1].len());
+        let choices = active.map_or([false; 2], |region| region.choices);
+        let enabled = !self.busy
+            && self.document.unsupported.is_none()
+            && active.is_some_and(|r| !r.manual && r.source_rows.iter().all(Option::is_some));
+        let view = cx.weak_entity();
         div()
             .flex()
             .flex_col()
-            .h(px(56. + rows.clamp(2, 6) as f32 * 22.))
+            .h(px(64. + rows.clamp(2, 7) as f32 * 25.))
             .flex_shrink_0()
-            .bg(rgb(0x17222d))
+            .rounded_md()
+            .overflow_hidden()
+            .bg(rgb(0x16212c))
             .child(
                 div()
                     .flex()
-                    .gap_2()
-                    .children(self.document.labels.iter().map(|label| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .p_2()
-                            .text_xs()
-                            .text_color(rgb(0x9fbcd5))
-                            .child(label.clone())
-                    })),
+                    .children(
+                        self.document
+                            .labels
+                            .iter()
+                            .enumerate()
+                            .map(|(side, label)| {
+                                let short = if side == 0 {
+                                    "Left source"
+                                } else {
+                                    "Right source"
+                                };
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p_2()
+                                    .border_r_1()
+                                    .border_color(rgb(0x354555))
+                                    .child(div().text_sm().child(short))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x9fbcd5))
+                                            .truncate()
+                                            .child(label.clone()),
+                                    )
+                            }),
+                    ),
             )
             .child(
-                uniform_list("conflict-source-lines", rows, move |range, _, _| {
+                uniform_list("conflict-source-lines", rows.max(1), move |range, _, _| {
                     range
-                        .map(|index| {
-                            div()
-                                .flex()
-                                .h(px(22.))
-                                .children(sources.iter().map(|lines| {
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .px_2()
-                                        .border_r_1()
-                                        .border_color(rgb(0x354555))
-                                        .font_family(super::super::MONOSPACE_FONT)
-                                        .text_xs()
-                                        .child(
+                        .map(|row| {
+                            div().flex().h(px(25.)).children((0..2).map(|side| {
+                                let index = offsets[side] + row;
+                                let active = ranges[side].as_ref().is_some_and(|range| {
+                                    range.contains(&index) || range.is_empty() && row == 0
+                                });
+                                let first = ranges[side].as_ref().is_some_and(|range| {
+                                    index == range.start || range.is_empty() && row == 0
+                                });
+                                let tint = if side == 0 { 0x274658 } else { 0x504331 };
+                                let accent = if side == 0 { 0xa4ddeb } else { 0xf3ce9d };
+                                let view = view.clone();
+                                let line = sources[side].get(index);
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .bg(rgb(if active { tint } else { 0x16212c }))
+                                    .border_r_1()
+                                    .border_color(rgb(0x354555))
+                                    .child(div().w(px(28.)).flex_shrink_0().children(
+                                        (enabled && first).then(|| {
+                                            let checked = choices[side];
+                                            let label = if side == 0 {
+                                                "Include left block"
+                                            } else {
+                                                "Include right block"
+                                            };
                                             div()
-                                                .flex()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .w(px(30.))
-                                                        .flex_shrink_0()
-                                                        .text_color(rgb(0x93aaba))
-                                                        .child((index + 1).to_string()),
-                                                )
-                                                .child(div().min_w_0().truncate().children(
-                                                    lines.get(index).map(|line| {
-                                                        if syntax && line.len() < 250 {
-                                                            super::super::diff::highlight(line)
-                                                                .into_any_element()
-                                                        } else {
-                                                            div()
-                                                                .child(line.clone())
-                                                                .into_any_element()
-                                                        }
-                                                    }),
-                                                )),
-                                        )
-                                }))
+                                                .id(("include-side", side))
+                                                .role(gpui::Role::CheckBox)
+                                                .aria_label(format!(
+                                                    "{label}, {}",
+                                                    if checked { "checked" } else { "unchecked" }
+                                                ))
+                                                .tab_stop(true)
+                                                .cursor_pointer()
+                                                .w_full()
+                                                .h(px(25.))
+                                                .text_center()
+                                                .text_color(rgb(accent))
+                                                .child(if checked { "☑" } else { "☐" })
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = view.update(cx, |view, cx| {
+                                                        view.toggle(side, cx)
+                                                    });
+                                                })
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(26.))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(rgb(0x93aaba))
+                                            .children(line.map(|_| (index + 1).to_string())),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(super::super::MONOSPACE_FONT)
+                                            .text_xs()
+                                            .children(line.map(|line| {
+                                                if syntax && line.len() < 250 {
+                                                    super::super::diff::highlight(line)
+                                                        .into_any_element()
+                                                } else {
+                                                    div().child(line.clone()).into_any_element()
+                                                }
+                                            })),
+                                    )
+                            }))
                         })
                         .collect()
                 })
+                .track_scroll(&self.source_scroll)
                 .flex_1()
                 .min_h_0(),
             )
     }
 
-    fn source(&self, index: usize, label: String) -> impl IntoElement {
-        let text = self.document.sides[index]
+    fn base(&self) -> impl IntoElement {
+        let text = self.document.sides[0]
             .as_deref()
-            .unwrap_or("This version has no file.");
-        let mut excerpt = String::new();
-        for (line, content) in text.lines().take(160).enumerate() {
-            use std::fmt::Write;
-            let _ = writeln!(
-                excerpt,
-                "{:>3}  {}",
-                line + 1,
-                content.chars().take(600).collect::<String>()
-            );
-        }
+            .unwrap_or("This version has no common base.");
         div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
+            .id("conflict-base")
+            .h(px(85.))
+            .flex_shrink_0()
+            .overflow_y_scroll()
+            .p_2()
+            .font_family(super::super::MONOSPACE_FONT)
+            .text_xs()
             .bg(rgb(0x17222d))
-            .border_1()
-            .border_color(rgb(0x354555))
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgb(0x9fbcd5))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .id(("conflict-source", index))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
-                    .p_2()
-                    .font_family(super::super::MONOSPACE_FONT)
-                    .text_xs()
-                    .child(excerpt),
-            )
+            .child(text.to_owned())
     }
 }
 
 impl Render for Resolver {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let text = &self.draft.read(cx).value;
-        let blocks = blocks(text);
-        let count = blocks.len();
-        let selected = self.selected.min(count.saturating_sub(1));
-        let dirty = text != &self.saved;
-        let enabled = !self.busy && self.document.unsupported.is_none();
-        let summary = if count > 0 {
-            format!("Conflict {} of {count}", selected + 1)
-        } else {
-            "No marked blocks".into()
-        };
-        let mut body = div()
+        let region = self.model.regions.get(self.selected);
+        let count = self.model.regions.len();
+        let unresolved = self.model.unresolved();
+        let ready = unresolved == 0 && blocks(&self.model.text).is_empty();
+        let dirty = self.model != self.saved_draft;
+        let message = self
+            .document
+            .unsupported
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.message.clone());
+        let editor = div()
             .id("conflict-editor")
             .size_full()
             .min_h_0()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_2()
             .p_2()
-            .child(div().flex_shrink_0().text_lg().child("Resolve conflict"))
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_sm()
                     .truncate()
+                    .text_sm()
                     .child(self.path.clone()),
             )
-            .children(
-                self.document
-                    .unsupported
-                    .map(|message| div().text_sm().child(message)),
-            )
-            .when(!self.message.is_empty(), |view| {
-                view.child(div().text_sm().child(self.message.clone()))
-            })
-            .child(self.sources())
-            .when(self.base_visible, |view| {
-                view.child(
-                    div()
-                        .flex()
-                        .h(px(90.))
-                        .flex_shrink_0()
-                        .child(self.source(0, "Index stage 1 · Base".into())),
-                )
-            })
+            .child(self.sources(region, cx))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .flex_wrap()
                     .gap_1()
+                    .child(div().text_lg().mr_2().child("Output"))
+                    .when(count > 0, |bar| {
+                        bar.child(
+                            div()
+                                .text_sm()
+                                .child(format!("Conflict {} of {count}", self.selected + 1)),
+                        )
+                    })
+                    .when(self.selected > 0, |bar| {
+                        bar.child(control("previous-conflict", "Prev").on_click(
+                            cx.listener(|view, _, _, cx| view.navigate(view.selected - 1, cx)),
+                        ))
+                    })
+                    .when(self.selected + 1 < count, |bar| {
+                        bar.child(control("next-conflict", "Next").on_click(
+                            cx.listener(|view, _, _, cx| view.navigate(view.selected + 1, cx)),
+                        ))
+                    })
                     .child(
                         control(
                             "toggle-base",
                             if self.base_visible {
                                 "Hide base"
                             } else {
-                                "Show base"
+                                "Base"
                             },
                         )
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.base_visible = !view.base_visible;
                             cx.notify();
                         })),
-                    )
-                    .child(div().text_sm().child(summary)),
+                    ),
+            )
+            .when(self.base_visible, |editor| editor.child(self.base()))
+            .when(self.document.unsupported.is_none(), |editor| {
+                editor.child(
+                    div()
+                        .id("editable-resolution")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .track_scroll(&self.output_scroll)
+                        .child(self.draft.clone()),
+                )
+            })
+            .children(
+                (!message.is_empty()).then(|| div().flex_shrink_0().text_sm().child(message)),
             );
+        let mut footer = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2();
+        if !self.busy && self.document.unsupported.is_none() {
+            if !ready {
+                footer = footer.child(div().text_sm().child(if unresolved > 0 {
+                    format!("{unresolved} unresolved")
+                } else {
+                    "Edit remaining markers".into()
+                }));
+            } else if self.saved_once && !dirty {
+                footer = footer.child(
+                    control(
+                        "stage-resolution",
+                        if self.confirm_markers {
+                            "Stage with markers"
+                        } else {
+                            "Stage resolution"
+                        },
+                    )
+                    .bg(rgb(0x2a5470))
+                    .on_click(cx.listener(|view, _, _, cx| view.stage(cx))),
+                );
+            } else {
+                footer = footer.child(
+                    control("save-resolution", "Save result")
+                        .bg(rgb(0x2a5470))
+                        .on_click(cx.listener(|view, _, _, cx| view.save(cx))),
+                );
+            }
+            if dirty {
+                footer = footer.child(control("discard-resolution", "Discard draft").on_click(
+                    cx.listener(|view, _, _, cx| {
+                        view.model = view.saved_draft.clone();
+                        let text = view.model.text.clone();
+                        view.draft.update(cx, |draft, cx| draft.set_value(text, cx));
+                        view.navigate(view.selected, cx);
+                        view.message = "Restored the last saved output.".into();
+                    }),
+                ));
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        if !dirty && !self.busy {
-            body = body.child(
+        if !dirty && !self.busy && (self.document.unsupported.is_some() || !ready) {
+            footer = footer.child(
                 control(
                     "external-merge-tool",
                     if self.confirm_external {
                         "Confirm external tool"
                     } else {
-                        "Open external merge tool"
+                        "External tool"
                     },
                 )
                 .on_click(cx.listener(|view, _, _, cx| view.open_external(cx))),
             );
         }
-        if !enabled {
-            return body;
-        }
-        if let Some(block) = blocks.get(selected) {
-            let excerpt = text[block.range.clone()]
-                .lines()
-                .take(10)
-                .collect::<Vec<_>>()
-                .join("\n");
-            body = body
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .when(count > 1, |row| {
-                            row.child(control("previous-conflict", "Previous").on_click(
-                                cx.listener(move |view, _, _, cx| {
-                                    view.selected = selected.saturating_sub(1);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                control("next-conflict", "Next").on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        view.selected = (selected + 1).min(count - 1);
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                        })
-                        .children(
-                            [
-                                (Choice::Left, "Accept left"),
-                                (Choice::Right, "Accept right"),
-                                (Choice::Both, "Accept both"),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, (choice, label))| {
-                                control(("accept-conflict", index), label).on_click(
-                                    cx.listener(move |view, _, _, cx| view.pick(choice, cx)),
-                                )
-                            }),
-                        ),
-                )
-                .when(count > 1, |view| {
-                    view.child(div().text_xs().text_color(rgb(0x9fbcd5)).child(excerpt))
-                });
-        }
-        body.child(div().flex_shrink_0().text_sm().child("Merge result"))
-            .child(
-                div()
-                    .id("editable-resolution")
-                    .max_h(px(240.))
-                    .overflow_y_scroll()
-                    .child(self.draft.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        control("save-resolution", "Save result")
-                            .on_click(cx.listener(|view, _, _, cx| view.save(cx))),
-                    )
-                    .when(self.saved_once && !dirty, |row| {
-                        row.child(
-                            control(
-                                "stage-resolution",
-                                if self.confirm_markers {
-                                    "Stage with markers"
-                                } else {
-                                    "Stage resolution"
-                                },
-                            )
-                            .on_click(cx.listener(|view, _, _, cx| view.stage(cx))),
-                        )
-                    })
-                    .when(dirty, |row| {
-                        row.child(control("discard-resolution", "Discard draft").on_click(
-                            cx.listener(|view, _, _, cx| {
-                                view.draft.update(cx, |draft, cx| {
-                                    draft.set_value(view.saved.clone(), cx)
-                                });
-                                view.message = "Restored the last saved result.".into();
-                                cx.notify();
-                            }),
-                        ))
-                    }),
-            )
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(editor.child(footer))
     }
 }

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::domain::operations::{Action, Area, FileChange, Request, Status};
 use gpui::{Context, Entity, IntoElement, Render, Window, div, prelude::*, px, rgb};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 use text_field::TextField;
 
 const PAGE: usize = 32;
@@ -31,6 +31,7 @@ pub(super) struct Changes {
     selected: Option<FileChange>,
     diff: Entity<DiffView>,
     resolver: Option<Entity<resolver::Resolver>>,
+    drafts: BTreeMap<Vec<u8>, Entity<resolver::Resolver>>,
     #[cfg(not(target_arch = "wasm32"))]
     patch: Option<crate::editor::patch::native::Patch>,
     page: usize,
@@ -59,6 +60,7 @@ impl Changes {
             selected: None,
             diff: cx.new(DiffView::new),
             resolver: None,
+            drafts: BTreeMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             patch: None,
             page: 0,
@@ -90,6 +92,21 @@ impl Changes {
     }
 
     fn run(&mut self, request: Option<Request>, cx: &mut Context<Self>) {
+        let focus = request.as_ref().is_some_and(|req| {
+            matches!(
+                req.action,
+                Action::Merge
+                    | Action::CherryPick
+                    | Action::Revert
+                    | Action::ApplyStash
+                    | Action::Pull
+                    | Action::Continue
+            )
+        });
+        self.run_and_review(request, focus, cx);
+    }
+
+    fn run_and_review(&mut self, request: Option<Request>, focus: bool, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -108,6 +125,7 @@ impl Changes {
             };
             self.state = Some(Arc::new(self.practice.state.clone()));
             self.page = 0;
+            self.review_conflicts(focus, cx);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -147,6 +165,7 @@ impl Changes {
                             view.note.push_str(&format!(" {e}"));
                         }
                     }
+                    view.review_conflicts(focus, cx);
                     cx.notify();
                 });
             })
@@ -155,7 +174,36 @@ impl Changes {
         cx.notify();
     }
 
+    fn review_conflicts(&mut self, focus: bool, cx: &mut Context<Self>) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        self.drafts.retain(|path, _| {
+            state
+                .files
+                .iter()
+                .any(|file| file.area == Area::Conflict && &file.path == path)
+        });
+        if focus
+            && let Some(file) = state
+                .files
+                .iter()
+                .find(|file| file.area == Area::Conflict)
+                .cloned()
+        {
+            self.open_file(file, cx);
+        }
+    }
+
     fn open_file(&mut self, file: FileChange, cx: &mut Context<Self>) {
+        if self.busy
+            || self
+                .resolver
+                .as_ref()
+                .is_some_and(|resolver| resolver.read(cx).busy())
+        {
+            return;
+        }
         self.selected = Some(file.clone());
         if file.area == Area::Conflict {
             self.open_conflict(file, cx);
@@ -228,9 +276,23 @@ impl Changes {
     pub(super) fn can_leave(&self, cx: &gpui::App) -> bool {
         !self.busy
             && self
+                .drafts
+                .values()
+                .all(|editor| editor.read(cx).can_leave())
+    }
+
+    fn back_to_changes(&mut self, cx: &mut Context<Self>) {
+        if self.busy
+            || self
                 .resolver
                 .as_ref()
-                .is_none_or(|resolver| resolver.read(cx).can_leave(cx))
+                .is_some_and(|resolver| resolver.read(cx).busy())
+        {
+            return;
+        }
+        self.selected = None;
+        self.resolver = None;
+        cx.notify();
     }
 
     fn apply_selection(
@@ -280,24 +342,28 @@ impl Changes {
 
     fn open_conflict(&mut self, file: FileChange, cx: &mut Context<Self>) {
         self.note.clear();
+        if let Some(draft) = self.drafts.get(&file.path).cloned() {
+            self.resolver = Some(draft);
+            cx.notify();
+            return;
+        }
+        self.resolver = None;
+        let path = file.path;
         #[cfg(target_arch = "wasm32")]
         {
-            let mut doc = self.practice.conflict();
-            if let Some(saved) = self.practice.resolution.as_ref() {
-                doc.original = saved.clone();
-            }
-            let resolver = cx.new(|cx| resolver::Resolver::new(file.path, doc, cx));
-            self.attach_resolver(resolver, cx);
+            let doc = self.practice.conflict(&path);
+            let resolver = cx.new(|cx| resolver::Resolver::new(path.clone(), doc, cx));
+            self.attach_resolver(path, resolver, cx);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.busy = true;
             self.note = "Reading conflict stages…".into();
             let root = self.root.clone();
-            let path = file.path.clone();
+            let git_path = path.clone();
             let task = cx
                 .background_executor()
-                .spawn(async move { crate::git::conflict::read(&root, &path) });
+                .spawn(async move { crate::git::conflict::read(&root, &git_path) });
             cx.spawn(async move |view, cx| {
                 let snapshot = task.await;
                 let _ = view.update(cx, |view, cx| {
@@ -306,9 +372,10 @@ impl Changes {
                     match snapshot {
                         Ok(snapshot) => {
                             let root = view.root.clone();
-                            let resolver =
-                                cx.new(|cx| resolver::Resolver::new(file.path, root, snapshot, cx));
-                            view.attach_resolver(resolver, cx);
+                            let resolver = cx.new(|cx| {
+                                resolver::Resolver::new(path.clone(), root, snapshot, cx)
+                            });
+                            view.attach_resolver(path, resolver, cx);
                         }
                         Err(error) => {
                             view.selected = None;
@@ -323,32 +390,87 @@ impl Changes {
         cx.notify();
     }
 
-    fn attach_resolver(&mut self, resolver: Entity<resolver::Resolver>, cx: &mut Context<Self>) {
-        cx.subscribe(
-            &resolver,
-            |panel, _, event: &resolver::ResolutionEvent, cx| match event {
+    fn attach_resolver(
+        &mut self,
+        path: Vec<u8>,
+        resolver: Entity<resolver::Resolver>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(&resolver, {
+            let path = path.clone();
+            move |panel, _, event: &resolver::ResolutionEvent, cx| match event {
                 #[cfg(not(target_arch = "wasm32"))]
                 resolver::ResolutionEvent::Refreshed => {
                     panel.changed = true;
-                    panel.run(None, cx);
+                    panel.drafts.remove(&path);
+                    panel.run_and_review(None, true, cx);
                 }
                 resolver::ResolutionEvent::Staged => {
                     #[cfg(target_arch = "wasm32")]
-                    panel.practice.resolve();
+                    panel.practice.resolve(&path);
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         panel.changed = true;
                     }
-                    panel.run(None, cx);
+                    panel.drafts.remove(&path);
+                    panel.run_and_review(None, true, cx);
                 }
                 #[cfg(target_arch = "wasm32")]
                 resolver::ResolutionEvent::Saved(text) => {
-                    panel.practice.resolution = Some(text.clone());
+                    panel
+                        .practice
+                        .resolutions
+                        .insert(path.clone(), text.clone());
                 }
-            },
-        )
+            }
+        })
         .detach();
+        resolver.update(cx, |editor, cx| editor.navigate(0, cx));
+        self.drafts.insert(path, resolver.clone());
         self.resolver = Some(resolver);
+    }
+
+    fn conflict_files(&self, state: &Status, cx: &mut Context<Self>) -> impl IntoElement {
+        let files = state
+            .files
+            .iter()
+            .filter(|file| file.area == Area::Conflict);
+        div()
+            .id("conflict-files")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .overflow_x_scroll()
+            .child(
+                control("conflicts-back", "Changes")
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|view, _, _, cx| view.back_to_changes(cx))),
+            )
+            .children(files.enumerate().map(|(index, file)| {
+                let file = file.clone();
+                let selected = self.selected.as_ref() == Some(&file);
+                let name = String::from_utf8_lossy(
+                    file.path
+                        .rsplit(|&byte| byte == b'/')
+                        .next()
+                        .unwrap_or_default(),
+                )
+                .into_owned();
+                let dirty = self
+                    .drafts
+                    .get(&file.path)
+                    .is_some_and(|editor| !editor.read(cx).can_leave());
+                control(
+                    ("conflict-file", index),
+                    if dirty { format!("{name} •") } else { name },
+                )
+                .flex_shrink_0()
+                .when(selected, |row| row.bg(rgb(0x2b526c)))
+                .on_click(cx.listener(move |panel, _, _, cx| panel.open_file(file.clone(), cx)))
+            }))
     }
 
     fn choose(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -571,6 +693,11 @@ impl Render for Changes {
                 })
             })
             .unwrap_or_default();
+        if let (Some(editor), Some(state)) = (self.resolver.clone(), self.state.clone()) {
+            return panel
+                .child(self.conflict_files(&state, cx))
+                .child(div().flex_1().min_h_0().child(editor));
+        }
         panel = panel.child(
             div()
                 .flex_shrink_0()
@@ -610,11 +737,7 @@ impl Render for Changes {
                 .child(
                     control("back-files", "Back to changes").on_click(cx.listener(
                         |v, _, _, cx| {
-                            if v.can_leave(cx) {
-                                v.selected = None;
-                                v.resolver = None;
-                                cx.notify();
-                            }
+                            v.back_to_changes(cx);
                         },
                     )),
                 )
@@ -627,6 +750,35 @@ impl Render for Changes {
                             body.child(self.diff.clone())
                         }),
                 );
+        }
+        if self.form.is_none() && !self.menu && Action::Continue.available(&state) {
+            let label = match state.operation {
+                Some(crate::domain::operations::InProgress::Merge) => "Continue merge",
+                Some(crate::domain::operations::InProgress::CherryPick) => "Continue cherry-pick",
+                _ => "Continue revert",
+            };
+            panel = panel.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .gap_2()
+                    .child(div().text_sm().child("All conflicts are staged."))
+                    .child(
+                        control("continue-resolution", label)
+                            .bg(rgb(0x2a5470))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.run(
+                                    Some(Request {
+                                        action: Action::Continue,
+                                        argument: String::new(),
+                                        file: None,
+                                    }),
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
         }
         if let Some(operation) = state.operation {
             let message = match operation {

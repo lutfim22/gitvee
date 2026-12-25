@@ -28,7 +28,7 @@ pub(in crate::ui) struct Practice {
     remote_branches: BTreeMap<String, String>,
     layout_index: Option<u8>,
     layout_head: u8,
-    pub resolution: Option<String>,
+    pub resolutions: BTreeMap<Vec<u8>, String>,
 }
 
 impl Default for Practice {
@@ -70,7 +70,7 @@ impl Default for Practice {
             merge_parent: None,
             layout_index: None,
             layout_head: 0,
-            resolution: None,
+            resolutions: BTreeMap::new(),
             stashes: Vec::new(),
             snapshots: BTreeMap::new(),
             next: 129,
@@ -143,20 +143,24 @@ impl Practice {
     }
 
     pub fn patch(&self, file: &FileChange) -> Vec<DiffLine> {
-        if file.path == b"src/layout.rs"
-            && file.area == Area::Staged
-            && let Some(text) = &self.resolution
+        if file.area == Area::Staged
+            && let Some(text) = self.resolutions.get(&file.path)
         {
-            let old = "const GAP: u8 = 8;";
-            if text.trim_end_matches(['\r', '\n']) == old {
+            let document = self.conflict_document(&file.path);
+            let old = document.sides[1].as_deref().unwrap_or_default();
+            if text == old {
                 return Vec::new();
             }
-            let mut lines = vec![DiffLine {
-                old: Some(1),
-                new: None,
-                change: Change::Removed,
-                text: old.into(),
-            }];
+            let mut lines = old
+                .lines()
+                .enumerate()
+                .map(|(row, line)| DiffLine {
+                    old: Some(row + 1),
+                    new: None,
+                    change: Change::Removed,
+                    text: line.to_owned().into(),
+                })
+                .collect::<Vec<_>>();
             lines.extend(text.lines().enumerate().map(|(index, line)| DiffLine {
                 old: None,
                 new: Some(index + 1),
@@ -218,7 +222,7 @@ impl Practice {
             merge_parent: None,
             layout_index: None,
             layout_head: 0,
-            resolution: None,
+            resolutions: BTreeMap::new(),
         }
     }
 
@@ -546,13 +550,16 @@ impl Practice {
                         .branches
                         .get(arg)
                         .and_then(|target| commit_number(target));
-                    self.resolution = None;
+                    self.resolutions.clear();
                     self.state.operation = Some(InProgress::Merge);
-                    self.state.files = vec![FileChange {
-                        path: b"src/layout.rs".to_vec(),
-                        area: Area::Conflict,
-                        code: 'U',
-                    }];
+                    self.state.files = [b"src/layout.rs".as_slice(), b"src/theme.rs"]
+                        .into_iter()
+                        .map(|path| FileChange {
+                            path: path.to_vec(),
+                            area: Area::Conflict,
+                            code: 'U',
+                        })
+                        .collect();
                     return Err(
                         "Fixture merge conflict. Open the conflicted file or abort the merge.",
                     );
@@ -597,28 +604,72 @@ impl Practice {
                     self.record(subject, false, self.merge_parent)?;
                 }
                 self.merge_parent = None;
-                self.resolution = None;
+                self.resolutions.clear();
                 self.state.files.clear();
                 self.state.operation = None;
             }
         }
         Ok(())
     }
-    pub fn conflict(&self) -> crate::editor::conflict::Conflict {
-        crate::editor::conflict::Conflict{
-            sides:[Some("const GAP: u8 = 4;\n".into()),Some("const GAP: u8 = 8;\n".into()),Some("const GAP: u8 = 12;\n".into())],
-            labels:["Stage 2 · main".into(),"Stage 3 · feature/history".into()],
-            original:"<<<<<<< HEAD\nconst GAP: u8 = 8;\n||||||| base\nconst GAP: u8 = 4;\n=======\nconst GAP: u8 = 12;\n>>>>>>> feature/history\n".into(),
-            unsupported:None,
+    pub fn conflict(&self, path: &[u8]) -> crate::editor::conflict::Conflict {
+        let mut doc = self.conflict_document(path);
+        if let Some(saved) = self.resolutions.get(path) {
+            doc.original = saved.clone();
+        }
+        doc
+    }
+
+    fn conflict_document(&self, path: &[u8]) -> crate::editor::conflict::Conflict {
+        let mut sides = [String::new(), String::new(), String::new()];
+        let mut original = String::new();
+        let mut add = |context: &str, base: &str, left: &str, right: &str| {
+            for (side, text) in sides.iter_mut().zip([base, left, right]) {
+                side.push_str(context);
+                side.push_str(text);
+            }
+            original.push_str(context);
+            original.push_str(&format!(
+                "<<<<<<< HEAD\n{left}||||||| base\n{base}=======\n{right}>>>>>>> feature/history\n"
+            ));
+        };
+        if path == b"src/theme.rs" {
+            add(
+                "// Theme defaults\n",
+                "const BORDER: u8 = 1;\n",
+                "const BORDER: u8 = 2;\n",
+                "const BORDER: u8 = 3;\n",
+            );
+        } else {
+            add(
+                "// Workspace spacing\n",
+                "const GAP: u8 = 4;\n",
+                "const GAP: u8 = 8;\n",
+                "const GAP: u8 = 12;\n",
+            );
+            add(
+                "\n// Compact mode\n",
+                "const PAD: u8 = 4;\n",
+                "const PAD: u8 = 6;\n",
+                "const PAD: u8 = 10;\n",
+            );
+        }
+        crate::editor::conflict::Conflict {
+            sides: sides.map(Some),
+            labels: ["Stage 2 · main".into(), "Stage 3 · feature/history".into()],
+            original,
+            unsupported: None,
         }
     }
 
-    pub fn resolve(&mut self) {
-        if self.state.operation.is_some() {
-            for file in &mut self.state.files {
-                file.area = Area::Staged;
-                file.code = 'M';
-            }
+    pub fn resolve(&mut self, path: &[u8]) {
+        if let Some(file) = self
+            .state
+            .files
+            .iter_mut()
+            .find(|file| file.area == Area::Conflict && file.path == path)
+        {
+            file.area = Area::Staged;
+            file.code = 'M';
         }
     }
 }

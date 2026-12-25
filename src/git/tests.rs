@@ -517,11 +517,13 @@ mod operations {
                 run_action(&root, Action::Switch, "main").unwrap();
             }
             fs::write(root.join("file"), text).unwrap();
-            fixture.git(&root, &["add", "file"]);
+            fs::write(root.join("other"), text).unwrap();
+            fixture.git(&root, &["add", "file", "other"]);
             run_action(&root, Action::Commit, text).unwrap();
         }
         assert!(run_action(&root, Action::Merge, "topic").is_err());
         let snapshot = crate::git::conflict::read(&root, b"file").unwrap();
+        let second = crate::git::conflict::read(&root, b"other").unwrap();
         let doc = &snapshot.document;
         assert_eq!(
             doc.sides,
@@ -533,6 +535,9 @@ mod operations {
         );
         let result = choose(&doc.original, &blocks(&doc.original)[0], Choice::Right);
         assert!(crate::git::conflict::stage(&root, &snapshot, &doc.original, false).is_err());
+        // A saved draft stays valid while a sibling conflict is resolved.
+        crate::git::conflict::save(&root, &second, &second.document.original, "topic\n").unwrap();
+        crate::git::conflict::stage(&root, &second, "topic\n", false).unwrap();
         crate::git::conflict::save(&root, &snapshot, &doc.original, &result).unwrap();
         assert_eq!(status(&root).unwrap().files[0].area, Area::Conflict);
         fs::write(root.join("file"), "external edit\n").unwrap();
