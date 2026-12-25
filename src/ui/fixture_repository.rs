@@ -2,7 +2,12 @@ use gpui::{Context, Entity, IntoElement, Render, Role, Window, div, prelude::*, 
 
 use crate::domain::{Reference, ReferenceKind, References};
 
-use super::{branches::BranchesView, history::HistoryView, inspection::Inspection};
+use super::{
+    branches::BranchesView,
+    changes::{Changes, fixture::Practice},
+    history::HistoryView,
+    inspection::Inspection,
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum FixtureRepository {
@@ -19,27 +24,11 @@ impl FixtureRepository {
         }
     }
 
-    pub(super) fn commit_count(self) -> usize {
-        match self {
-            Self::Merge => 128,
-            Self::Empty => 0,
-        }
-    }
-
     pub(super) fn references(self) -> References {
         if self == Self::Empty {
             return References::default();
         }
         let entries = [
-            (ReferenceKind::Branch, "docs/windows", 124),
-            (ReferenceKind::Branch, "feature/history", 127),
-            (ReferenceKind::Branch, "feature/keyboard", 121),
-            (ReferenceKind::Branch, "main", 128),
-            (ReferenceKind::Branch, "release/alpha", 104),
-            (ReferenceKind::Branch, "spike/graph-layout", 112),
-            (ReferenceKind::Branch, "test/large-repository", 100),
-            (ReferenceKind::Remote, "origin/main", 128),
-            (ReferenceKind::Remote, "origin/feature/history", 126),
             (ReferenceKind::Tag, "v0.2.0", 128),
             (ReferenceKind::Tag, "v0.1.0", 112),
             (
@@ -54,7 +43,7 @@ impl FixtureRepository {
             kind,
             name: name.into(),
             tip: Some(format!("{id:06x}")),
-            is_current: name == "main" || name == "sample-app",
+            is_current: name == "sample-app",
         })
         .collect();
         References {
@@ -66,6 +55,8 @@ impl FixtureRepository {
 
 pub(super) struct FixtureBar {
     active: FixtureRepository,
+    practice: Option<Entity<Changes>>,
+    empty: Option<Entity<Changes>>,
     history: Entity<HistoryView>,
     inspection: Entity<Inspection>,
     branches: Entity<BranchesView>,
@@ -79,11 +70,51 @@ impl FixtureBar {
         branches: Entity<BranchesView>,
     ) -> Self {
         Self {
+            practice: None,
+            empty: None,
             active,
             history,
             inspection,
             branches,
         }
+    }
+
+    pub(super) fn changes(&mut self, cx: &mut Context<Self>) -> Entity<Changes> {
+        match self.active {
+            FixtureRepository::Merge => self
+                .practice
+                .get_or_insert_with(|| cx.new(|cx| Changes::new(Practice::default(), cx)))
+                .clone(),
+            FixtureRepository::Empty => self
+                .empty
+                .get_or_insert_with(|| cx.new(|cx| Changes::new(Practice::empty(), cx)))
+                .clone(),
+        }
+    }
+
+    pub(super) fn sync_graph(&mut self, keep_position: bool, cx: &mut Context<Self>) {
+        let panel = self.changes(cx);
+        let practice = panel.read(cx).practice();
+        let count = crate::domain::operations::changed_paths(&practice.state.files);
+        let graph = practice.graph();
+        let refs = practice.references(self.active.references());
+        let lost = self.history.update(cx, |history, cx| {
+            let selected = history.has_selection();
+            history.show_fixture(graph, keep_position, cx);
+            history.set_working_tree(count, cx);
+            history.show_reference_labels(Some(&refs), None, cx);
+            selected && !history.has_selection()
+        });
+        if lost || !keep_position {
+            self.inspection.update(cx, |view, cx| view.reset(cx));
+        }
+        self.branches.update(cx, |branches, cx| {
+            if keep_position {
+                branches.update_references(refs, cx);
+            } else {
+                branches.show(refs, cx);
+            }
+        });
     }
 
     fn select(&mut self, fixture: FixtureRepository, cx: &mut Context<Self>) {
@@ -92,15 +123,7 @@ impl FixtureBar {
         }
 
         self.active = fixture;
-        let references = fixture.references();
-        self.history.update(cx, |history, cx| {
-            history.show_fixture(fixture.commit_count(), cx);
-            history.show_reference_labels(Some(&references), None, cx);
-        });
-        self.inspection
-            .update(cx, |inspection, cx| inspection.reset(cx));
-        self.branches
-            .update(cx, |branches, cx| branches.show(references, cx));
+        self.sync_graph(false, cx);
         cx.notify();
     }
 }

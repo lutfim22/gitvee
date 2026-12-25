@@ -2,7 +2,7 @@
 
 The browser preview runs the shared GPUI repository explorer. **Merge demo** includes 128 synthetic commits, selectable reference tips, changed files and a sample unified diff. **Empty demo** exercises empty history and reference groups. The layout adapts to the available browser size and keeps commit selection and scroll context across view changes.
 
-The web entry point uses GPUI's single-threaded browser backend. The browser target uses a read-only fixture selector and excludes native Git processes and file dialogs. The Windows application continues to use its native GPUI backend and the Windows workflow supplies the release executable.
+The web entry point uses GPUI's single-threaded browser backend. The browser target uses a fixture selector and excludes native Git processes and file dialogs. The Windows application continues to use its native GPUI backend and the Windows workflow supplies the release executable.
 
 ## Build and serve
 
@@ -40,9 +40,9 @@ The browser check covers the shared views and fixture behavior. Use the [Windows
 
 ## Review the working tree on Android
 
-1. Open **Changes** from History. The practice checkout starts with one staged file, one unstaged file, and one untracked file.
+1. Tap the **WIP** row above HEAD, or open **Changes** from History. The practice checkout starts with one staged file, one unstaged file, and one untracked file.
 2. Tap **notes.txt** to inspect its added line. Tap **Back to changes**, then **Stage** beside that file. It appears under **Staged**. **Unstage** returns it to **Untracked**.
-3. Open **Actions**, choose **Commit**, edit the suggested message, and tap **Confirm Commit**. Only the staged entries disappear.
-4. Choose **Stash changes** and confirm to reach a clean checkout. Choose **Merge**, use the suggested fixture branch, and confirm. Test **Abort**, or tap **Simulate resolution** and then **Continue**. The preview retains all changes in memory until reload.
+3. Open **Actions**, choose **Commit**, edit the suggested message, and tap **Confirm Commit**. Only the staged entries disappear. Tap **Back to history** and verify that your commit subject appears above the previous HEAD.
+4. Choose **Stash changes** and confirm to reach a clean checkout. Go back to History and check that the WIP row is gone, then reopen **Changes**. Choose **Merge**, use the suggested fixture branch, and confirm. Test **Abort**, or tap **Simulate resolution** and then **Continue**. The preview retains all changes in memory until reload.
 
 The practice checkout models the interaction flow. Validate hooks, authentication, real refs, the Git index and filesystem effects separately using the Windows executable and a disposable repository.

@@ -248,7 +248,7 @@ fn reads_real_merge_topology_in_child_before_parent_order() {
         .collect();
     assert_eq!(parent_subjects, ["Main change", "Topic change"]);
 
-    let (_, contents) = crate::application::load_repository(&repo).unwrap();
+    let (_, contents) = crate::application::load_repository(&repo, PAGE_SIZE).unwrap();
     let history = contents.history.unwrap();
     assert_eq!(history.graph.len(), 5);
     let rows = history.graph.rows_in(0..2);
@@ -499,6 +499,7 @@ mod operations {
         stage(&root, &status(&root).unwrap(), Area::Unstaged).unwrap();
         fs::write(root.join(name), "third\n").unwrap();
         assert_eq!(status(&root).unwrap().files.len(), 2);
+        assert_eq!(crate::git::operations::working_tree_count(&root), Ok(1));
         stage(&root, &status(&root).unwrap(), Area::Staged).unwrap();
         run_action(&root, Action::Stash, "").unwrap();
         run_action(&root, Action::Switch, "main").unwrap();

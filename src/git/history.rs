@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::{MetadataError, Repository, command, find_git, parse_id, read_metadata};
+use super::{MetadataError, command, find_git, parse_id, read_metadata};
 
 pub(crate) const PAGE_SIZE: usize = 500;
 pub(crate) const MAX_HISTORY_ROWS: usize = 8_000;
@@ -21,7 +21,8 @@ pub(crate) struct HistoryCommit {
     pub(crate) subject: String,
 }
 
-pub(crate) fn read_history(repository: &Repository) -> Result<HistoryPage, MetadataError> {
+#[cfg(test)]
+pub(crate) fn read_history(repository: &super::Repository) -> Result<HistoryPage, MetadataError> {
     read_history_at(&repository.root, repository.revision.as_deref(), PAGE_SIZE)
 }
 
