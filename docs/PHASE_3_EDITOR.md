@@ -16,5 +16,7 @@ The merge result starts from the current file on disk. Per-block actions are off
 
 1. Open Changes and select **src/layout.rs**. Toggle **Side by side**. Tap an added or removed line and choose **Stage line**. Verify staged and unstaged entries coexist. The diff header also offers whole-hunk staging.
 2. Stash any remaining changes, then choose **Actions → Merge** and use the suggested fixture branch.
-3. Open **src/layout.rs** under **Conflicts**. Review the source panes, open **Show base**, and choose **Accept right** or edit the merge result. Save it and confirm the file is still a conflict. Use **Stage resolution**, then **Actions → Continue**.
+3. The resolver opens **layout.rs** as soon as the merge reports conflicts. Check a source beside each highlighted block and use **Next** between blocks. Switch files using the tabs if you want to check draft retention. Choose **Save result**, then **Stage resolution**. The next unresolved file opens automatically. After both files are staged, choose **Continue merge**.
 4. On Windows, repeat against a disposable repository. Change a conflicted file externally before Save or Stage to verify the stale draft never replaces the newer file.
+
+The conflict workspace opens automatically when a Git action produces a conflict. Use the file tabs to switch between drafts. Select either or both checkboxes beside the highlighted source blocks. Output updates immediately and removing both checks restores the unresolved preview. Prev and Next align the source panes and the output selection to the same block. The primary action moves from Save result to Stage resolution, then opens the next unresolved file or offers Continue in the Changes workspace.

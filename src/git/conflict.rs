@@ -189,9 +189,17 @@ fn worktree_text(root: &Path, path: &[u8]) -> Result<(PathBuf, String)> {
     Ok((target, utf8(contents)?))
 }
 
+// Other files may be resolved while this file's draft is open.
+fn same_operation(
+    a: &crate::domain::operations::Status,
+    b: &crate::domain::operations::Status,
+) -> bool {
+    a.head == b.head && a.branch == b.branch && a.operation == b.operation
+}
+
 fn recheck(root: &Path, snapshot: &Snapshot, expected: &str) -> Result<PathBuf> {
     if snapshot.document.unsupported.is_some()
-        || status(root)? != snapshot.checkout
+        || !same_operation(&status(root)?, &snapshot.checkout)
         || stages(root, &snapshot.path)? != snapshot.stages
     {
         return Err(STALE);
@@ -274,7 +282,9 @@ pub(crate) fn stage(
 
 pub(crate) fn external_tool(root: &Path, snapshot: &Snapshot) -> Result<()> {
     let _guard = WRITER.lock().map_err(|_| STALE)?;
-    if status(root)? != snapshot.checkout || stages(root, &snapshot.path)? != snapshot.stages {
+    if !same_operation(&status(root)?, &snapshot.checkout)
+        || stages(root, &snapshot.path)? != snapshot.stages
+    {
         return Err(STALE);
     }
     let mut configured = false;
