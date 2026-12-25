@@ -629,6 +629,12 @@ impl Render for Changes {
         }
         if let Some(operation) = state.operation {
             let message = match operation {
+                crate::domain::operations::InProgress::External
+                    if state.files.iter().any(|file| file.area == Area::Conflict) =>
+                {
+                    "Resolve conflicted files here, then continue the operation in your Git tool."
+                        .into()
+                }
                 crate::domain::operations::InProgress::External => {
                     "Finish the existing Git operation in your Git tool, then refresh.".to_owned()
                 }

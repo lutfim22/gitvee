@@ -245,6 +245,7 @@ impl Resolver {
 
     fn sources(&self) -> impl IntoElement {
         let sources = self.source_lines.clone();
+        let syntax = super::super::diff::syntax_path(&self.path);
         let rows = sources[0].len().max(sources[1].len());
         div()
             .flex()
@@ -294,8 +295,17 @@ impl Resolver {
                                                         .text_color(rgb(0x93aaba))
                                                         .child((index + 1).to_string()),
                                                 )
-                                                .child(div().min_w_0().truncate().child(
-                                                    lines.get(index).cloned().unwrap_or_default(),
+                                                .child(div().min_w_0().truncate().children(
+                                                    lines.get(index).map(|line| {
+                                                        if syntax && line.len() < 250 {
+                                                            super::super::diff::highlight(line)
+                                                                .into_any_element()
+                                                        } else {
+                                                            div()
+                                                                .child(line.clone())
+                                                                .into_any_element()
+                                                        }
+                                                    }),
                                                 )),
                                         )
                                 }))

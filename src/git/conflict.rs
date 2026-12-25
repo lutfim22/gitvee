@@ -169,6 +169,13 @@ fn worktree_text(root: &Path, path: &[u8]) -> Result<(PathBuf, String)> {
             return Err("Links and special files require an external merge tool.");
         }
     }
+    let canonical_root = root.canonicalize().map_err(|_| STALE)?;
+    let canonical_target = target
+        .canonicalize()
+        .map_err(|_| "The working file is unavailable.")?;
+    if !canonical_target.starts_with(canonical_root) {
+        return Err("The working file resolves outside the repository.");
+    }
     if name.as_os_str().is_empty() || !target.is_file() {
         return Err("The working file is unavailable.");
     }

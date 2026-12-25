@@ -21,6 +21,20 @@ pub(crate) struct Block {
     pub right: Range<usize>,
 }
 
+fn marker(line: &str) -> Option<(u8, usize)> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let symbol = *line.as_bytes().first()?;
+    if !matches!(symbol, b'<' | b'>' | b'|' | b'=') {
+        return None;
+    }
+    let width = line.bytes().take_while(|&byte| byte == symbol).count();
+    if width < 7 {
+        return None;
+    }
+    let tail = &line[width..];
+    (tail.is_empty() || (symbol != b'=' && tail.starts_with(' '))).then_some((symbol, width))
+}
+
 pub(crate) fn blocks(text: &str) -> Vec<Block> {
     let mut result = Vec::new();
     let mut offset = 0;
@@ -29,24 +43,33 @@ pub(crate) fn blocks(text: &str) -> Vec<Block> {
     let mut right = None;
     for line in text.split_inclusive('\n') {
         let end = offset + line.len();
-        if line.starts_with("<<<<<<< ") {
-            start = Some((offset, end));
-            left_end = None;
-            right = None;
-        } else if start.is_some() && line.starts_with("||||||| ") {
-            left_end = Some(offset);
-        } else if start.is_some() && line.trim_end_matches(['\r', '\n']) == "=======" {
-            left_end = left_end.or(Some(offset));
-            right = Some(end);
-        } else if line.starts_with(">>>>>>> ")
-            && let (Some((begin, left)), Some(left_end), Some(right_start)) =
-                (start.take(), left_end.take(), right.take())
-        {
-            result.push(Block {
-                range: begin..end,
-                left: left..left_end,
-                right: right_start..offset,
-            });
+        if let Some((symbol, width)) = marker(line) {
+            if symbol == b'<' {
+                start = Some((offset, end, width));
+                left_end = None;
+                right = None;
+            } else if let Some((begin, left, opening_width)) = start
+                && width == opening_width
+            {
+                match symbol {
+                    b'|' if right.is_none() => left_end = Some(offset),
+                    b'=' if right.is_none() => {
+                        left_end = left_end.or(Some(offset));
+                        right = Some(end);
+                    }
+                    b'>' => {
+                        if let (Some(left_end), Some(right_start)) = (left_end, right) {
+                            result.push(Block {
+                                range: begin..end,
+                                left: left..left_end,
+                                right: right_start..offset,
+                            });
+                        }
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
         }
         offset = end;
     }
@@ -67,17 +90,19 @@ pub(crate) fn choose(text: &str, block: &Block, choice: Choice) -> String {
 }
 
 pub(crate) fn contains_markers(text: &str) -> bool {
-    text.lines().any(|line| {
-        line.starts_with("<<<<<<< ")
-            || line.starts_with(">>>>>>> ")
-            || line.starts_with("||||||| ")
-            || line == "======="
-    })
+    text.lines().any(|line| marker(line).is_some())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_custom_git_marker_width_in_saved_results() {
+        let input = "<<<<<<<<<<< HEAD\nleft\n===========\nright\n>>>>>>>>>>> topic\n";
+        assert!(contains_markers(input));
+        assert_eq!(blocks(input).len(), 1);
+    }
 
     #[test]
     fn chooses_a_diff3_block_without_touching_another_block_or_manual_edits() {
