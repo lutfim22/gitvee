@@ -226,6 +226,49 @@ impl Practice {
         }
     }
 
+    pub fn linear() -> Self {
+        let tip = format!("{:040x}", 6);
+        Self {
+            state: Status {
+                branch: Some("topic/layout".into()),
+                head: Some(tip.clone()),
+                ..Status::default()
+            },
+            branches: BTreeMap::from([("topic/layout".into(), tip)]),
+            commits: synthetic_commits(6),
+            next: 7,
+            ..Self::empty()
+        }
+    }
+
+    pub fn rebase_plan(&self, base: &str) -> Result<crate::domain::rebase::Plan, &'static str> {
+        use crate::domain::rebase::{Candidate, MAX_STEPS, Plan, checkout};
+
+        let (branch, tip) = checkout(&self.state)?;
+        let base = commit_number(base).ok_or("Select a commit from the graph.")?;
+        let mut next = commit_number(tip).ok_or("Could not read the fixture tip.")?;
+        let mut commits = Vec::new();
+        while next != base && commits.len() <= MAX_STEPS {
+            let commit = self
+                .commits
+                .iter()
+                .find(|commit| commit.id == next)
+                .ok_or("Choose an ancestor of the checked-out branch.")?;
+            let [parent] = commit.parents.as_slice() else {
+                return Err("This range contains a merge commit. Choose a later linear base.");
+            };
+            commits.push(Candidate {
+                id: format!("{:040x}", commit.id),
+                parents: vec![format!("{parent:040x}")],
+                subject: commit.subject.to_string(),
+                message: commit.subject.to_string(),
+            });
+            next = *parent;
+        }
+        commits.reverse();
+        Plan::new(branch, &format!("{base:040x}"), tip, commits)
+    }
+
     pub fn graph(&self) -> Arc<History> {
         let mut reachable: HashSet<_> = self
             .state

@@ -5,6 +5,7 @@ mod diff;
 mod fixture_repository;
 mod history;
 mod inspection;
+mod rebase;
 #[cfg(not(target_arch = "wasm32"))]
 mod repository;
 mod viewport_scroll;
@@ -19,7 +20,8 @@ use diff::DiffView;
 #[cfg(target_arch = "wasm32")]
 use fixture_repository::{FixtureBar as RepositoryBar, FixtureRepository};
 use history::HistoryView;
-use inspection::{Destination, Inspection};
+use inspection::{Destination, Inspection, PlanRebase};
+use rebase::RebasePlanner;
 #[cfg(not(target_arch = "wasm32"))]
 use repository::RepositoryBar;
 
@@ -43,6 +45,7 @@ pub(crate) struct WorkspaceView {
     changes_open: bool,
     history: Entity<HistoryView>,
     inspection: Entity<Inspection>,
+    rebase: Option<Entity<RebasePlanner>>,
     branches: Entity<BranchesView>,
     show_references: bool,
     show_details: bool,
@@ -128,6 +131,24 @@ impl WorkspaceView {
             },
         )
         .detach();
+        cx.subscribe(&inspection, |view, _, request: &PlanRebase, cx| {
+            #[cfg(not(target_arch = "wasm32"))]
+            let planner = {
+                let Some(root) = view.repository.read(cx).active_root() else {
+                    return;
+                };
+                cx.new(|cx| RebasePlanner::load(root, request.0.clone(), cx))
+            };
+            #[cfg(target_arch = "wasm32")]
+            let planner = {
+                let changes = view.repository.update(cx, |bar, cx| bar.changes(cx));
+                let plan = changes.read(cx).practice().rebase_plan(&request.0);
+                cx.new(|cx| RebasePlanner::fixture(plan, cx))
+            };
+            view.rebase = Some(planner);
+            cx.notify();
+        })
+        .detach();
         cx.observe(&repository, |_, _, cx| cx.notify()).detach();
         cx.observe(&inspection, |_, _, cx| cx.notify()).detach();
         #[cfg(not(target_arch = "wasm32"))]
@@ -156,6 +177,7 @@ impl WorkspaceView {
             repository,
             history,
             inspection,
+            rebase: None,
             branches,
             show_references: true,
             show_details: true,
@@ -310,6 +332,24 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(planner) = self.rebase.clone() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(0x11161d))
+                .text_color(rgb(0xeaf0f8))
+                .child(div().p_1().flex_shrink_0().child(
+                    control("close-rebase-planner", "Back to commit").on_click(cx.listener(
+                        |view, _, _, cx| {
+                            view.rebase = None;
+                            cx.notify();
+                        },
+                    )),
+                ))
+                .child(div().min_h_0().flex_1().child(planner))
+                .into_any_element();
+        }
         if self.changes_open
             && let Some(changes) = self.changes.clone()
         {

@@ -3,7 +3,8 @@ use std::rc::Rc;
 use std::{collections::VecDeque, path::PathBuf};
 
 use gpui::{
-    Context, Div, Entity, IntoElement, Render, Window, div, prelude::*, px, rgb, uniform_list,
+    Context, Div, Entity, EventEmitter, IntoElement, Render, Window, div, prelude::*, px, rgb,
+    uniform_list,
 };
 
 use crate::{
@@ -67,6 +68,9 @@ pub(super) struct Inspection {
     #[cfg(not(target_arch = "wasm32"))]
     pending: VecDeque<PendingRead>,
 }
+
+pub(super) struct PlanRebase(pub String);
+impl EventEmitter<PlanRebase> for Inspection {}
 
 impl Inspection {
     pub(super) fn new(diff: Entity<DiffView>) -> Self {
@@ -598,6 +602,14 @@ impl Render for Inspection {
                     )
                     .child(parent_controls(detail, self.parent, cx)),
             )
+            .when(!self.stash, |panel| {
+                let base = detail.id.clone();
+                panel.child(div().px_4().pt_2().flex_shrink_0().child(
+                    control("plan-interactive-rebase", "Plan interactive rebase").on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(PlanRebase(base.clone()))),
+                    ),
+                ))
+            })
             .child(
                 div()
                     .px_4()

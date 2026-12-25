@@ -5,7 +5,7 @@ use gpui::{
 };
 use std::ops::Range;
 
-pub(super) struct TextField {
+pub(in crate::ui) struct TextField {
     pub value: String,
     label: &'static str,
     focus: FocusHandle,

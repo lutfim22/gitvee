@@ -1,7 +1,7 @@
 #[cfg(target_arch = "wasm32")]
 pub(super) mod fixture;
 mod resolver;
-mod text_field;
+pub(super) mod text_field;
 
 use super::{
     BORDER_COLOR, PANE_COLOR, control,

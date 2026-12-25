@@ -14,6 +14,7 @@ pub(super) enum FixtureRepository {
     #[default]
     Merge,
     Empty,
+    Rebase,
 }
 
 impl FixtureRepository {
@@ -21,11 +22,12 @@ impl FixtureRepository {
         match self {
             Self::Merge => "Merge demo",
             Self::Empty => "Empty demo",
+            Self::Rebase => "Rebase demo",
         }
     }
 
     pub(super) fn references(self) -> References {
-        if self == Self::Empty {
+        if self != Self::Merge {
             return References::default();
         }
         let entries = [
@@ -52,6 +54,7 @@ pub(super) struct FixtureBar {
     active: FixtureRepository,
     practice: Option<Entity<Changes>>,
     empty: Option<Entity<Changes>>,
+    rebase: Option<Entity<Changes>>,
     history: Entity<HistoryView>,
     inspection: Entity<Inspection>,
     branches: Entity<BranchesView>,
@@ -67,6 +70,7 @@ impl FixtureBar {
         Self {
             practice: None,
             empty: None,
+            rebase: None,
             active,
             history,
             inspection,
@@ -84,6 +88,10 @@ impl FixtureBar {
                 .empty
                 .get_or_insert_with(|| cx.new(|cx| Changes::new(Practice::empty(), cx)))
                 .clone(),
+            FixtureRepository::Rebase => self
+                .rebase
+                .get_or_insert_with(|| cx.new(|cx| Changes::new(Practice::linear(), cx)))
+                .clone(),
         }
     }
 
@@ -95,6 +103,7 @@ impl FixtureBar {
         let panel = match self.active {
             FixtureRepository::Merge => &self.practice,
             FixtureRepository::Empty => &self.empty,
+            FixtureRepository::Rebase => &self.rebase,
         };
         panel.as_ref()?.read(cx).practice().snapshot(id)
     }
@@ -160,7 +169,12 @@ impl Render for FixtureBar {
             .border_b_1()
             .border_color(rgb(0x293443))
             .children(
-                [FixtureRepository::Merge, FixtureRepository::Empty].map(|fixture| {
+                [
+                    FixtureRepository::Merge,
+                    FixtureRepository::Empty,
+                    FixtureRepository::Rebase,
+                ]
+                .map(|fixture| {
                     div()
                         .id(fixture.label())
                         .role(Role::Button)
