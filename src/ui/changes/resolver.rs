@@ -320,7 +320,8 @@ impl Resolver {
                                     "Right source"
                                 };
                                 div()
-                                    .flex_1()
+                                    .w(gpui::relative(0.5))
+                                    .flex_shrink_0()
                                     .min_w_0()
                                     .p_2()
                                     .border_r_1()
@@ -353,7 +354,8 @@ impl Resolver {
                                 let view = view.clone();
                                 let line = sources[side].get(index);
                                 div()
-                                    .flex_1()
+                                    .w(gpui::relative(0.5))
+                                    .flex_shrink_0()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .flex()
@@ -362,9 +364,10 @@ impl Resolver {
                                     .bg(rgb(if active { tint } else { 0x16212c }))
                                     .border_r_1()
                                     .border_color(rgb(0x354555))
-                                    .child(div().w(px(28.)).flex_shrink_0().children(
+                                    .child(div().w(px(24.)).flex_shrink_0().children(
                                         (enabled && first).then(|| {
                                             let checked = choices[side];
+                                            let key_view = view.clone();
                                             let label = if side == 0 {
                                                 "Include left block"
                                             } else {
@@ -381,9 +384,36 @@ impl Resolver {
                                                 .cursor_pointer()
                                                 .w_full()
                                                 .h(px(25.))
-                                                .text_center()
-                                                .text_color(rgb(accent))
-                                                .child(if checked { "☑" } else { "☐" })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .focus_visible(|style| style.bg(rgb(0x324f65)))
+                                                .child(
+                                                    div()
+                                                        .size(px(13.))
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(rgb(accent))
+                                                        .when(checked, |mark| {
+                                                            mark.bg(rgb(accent))
+                                                                .text_color(rgb(0x10202c))
+                                                                .text_size(px(11.))
+                                                                .text_center()
+                                                                .child("✓")
+                                                        }),
+                                                )
+                                                .on_key_down(move |event, window, cx| {
+                                                    if matches!(
+                                                        event.keystroke.key.as_str(),
+                                                        "space" | "enter"
+                                                    ) {
+                                                        let _ = key_view.update(cx, |view, cx| {
+                                                            view.toggle(side, cx)
+                                                        });
+                                                        window.prevent_default();
+                                                        cx.stop_propagation();
+                                                    }
+                                                })
                                                 .on_click(move |_, _, cx| {
                                                     let _ = view.update(cx, |view, cx| {
                                                         view.toggle(side, cx)
@@ -393,7 +423,7 @@ impl Resolver {
                                     ))
                                     .child(
                                         div()
-                                            .w(px(26.))
+                                            .w(px(20.))
                                             .flex_shrink_0()
                                             .text_xs()
                                             .text_color(rgb(0x93aaba))
@@ -404,7 +434,7 @@ impl Resolver {
                                             .min_w_0()
                                             .truncate()
                                             .font_family(super::super::MONOSPACE_FONT)
-                                            .text_xs()
+                                            .text_size(px(11.))
                                             .children(line.map(|line| {
                                                 if syntax && line.len() < 250 {
                                                     super::super::diff::highlight(line)
