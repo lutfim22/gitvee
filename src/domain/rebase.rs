@@ -67,7 +67,7 @@ impl Action {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Step {
     original_position: usize,
     pub commit: Candidate,
@@ -89,7 +89,7 @@ impl Step {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Plan {
     pub branch: String,
     pub base: String,

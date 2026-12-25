@@ -16,6 +16,10 @@ pub(super) fn git(root: &Path) -> Result<std::process::Command> {
     Ok(command(&find_git().ok_or("Git was not found.")?, root))
 }
 
+pub(super) fn git_directory(root: &Path) -> Result<std::path::PathBuf> {
+    parse_path(line(&read(root, &["rev-parse", "--absolute-git-dir"])?)).map_err(|_| STALE)
+}
+
 fn metadata_error(error: MetadataError) -> &'static str {
     match error {
         MetadataError::OutputLimit => "The result exceeds the 1 MiB review limit.",
@@ -84,9 +88,11 @@ pub(crate) fn status(root: &Path) -> Result<Status> {
         return Err(STALE);
     }
     let files = read_files(root)?;
-    let git_dir =
-        parse_path(line(&read(root, &["rev-parse", "--absolute-git-dir"])?)).map_err(|_| STALE)?;
-    let operation = if ["rebase-merge", "rebase-apply", "BISECT_START", "sequencer"]
+    let git_dir = git_directory(root)?;
+    let rebase = super::rebase::progress(&git_dir);
+    let operation = if rebase.is_some() {
+        Some(InProgress::Rebase)
+    } else if ["rebase-merge", "rebase-apply", "BISECT_START", "sequencer"]
         .iter()
         .any(|m| git_dir.join(m).exists())
     {
@@ -138,6 +144,7 @@ pub(crate) fn status(root: &Path) -> Result<Status> {
         },
         head: repo.revision,
         operation,
+        rebase,
         remotes,
         stash: parse_id(line(&stash)).map(str::to_owned),
         index_changes: read(
@@ -278,7 +285,7 @@ pub(crate) fn apply_patch(
 
 // Git's sequencer can replace ignored files when applying a tree. Check both
 // directions of a file/directory collision before entering that machinery.
-fn protect_ignored_paths(root: &Path, changes: &[u8]) -> Result<()> {
+pub(super) fn protect_ignored_paths(root: &Path, changes: &[u8]) -> Result<()> {
     use std::collections::BTreeSet;
     fn key(bytes: &[u8]) -> String {
         // A conservative fold also protects case-insensitive working trees.
@@ -523,7 +530,10 @@ pub(crate) fn execute(root: &Path, expected: &Status, request: &Request) -> Resu
                 arg,
             ]);
         }
-        Continue | Abort => {
+        Continue | Skip | Abort => {
+            if state.rebase.is_some() {
+                return super::rebase::recover(root, &state, action);
+            }
             let verb = match state.operation {
                 Some(InProgress::Merge) => "merge",
                 Some(InProgress::CherryPick) => "cherry-pick",
@@ -543,7 +553,7 @@ pub(crate) fn execute(root: &Path, expected: &Status, request: &Request) -> Resu
     run_mutation(cmd)
 }
 
-fn run_mutation(mut cmd: std::process::Command) -> Result<()> {
+pub(super) fn run_mutation(mut cmd: std::process::Command) -> Result<()> {
     // Drain diagnostics even after reaching the display limit so a verbose hook cannot block Git.
     let mut child = cmd
         .stdout(Stdio::null())

@@ -18,7 +18,20 @@ pub(crate) enum InProgress {
     Merge,
     CherryPick,
     Revert,
+    Rebase,
     External,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RebaseProgress {
+    pub branch: String,
+    pub base: String,
+    pub original_tip: String,
+    pub commit: String,
+    pub step: usize,
+    pub total: usize,
+    pub editing: bool,
+    pub sequence: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,6 +40,7 @@ pub(crate) struct Status {
     pub branch: Option<String>,
     pub head: Option<String>,
     pub operation: Option<InProgress>,
+    pub rebase: Option<RebaseProgress>,
     pub remotes: Vec<String>,
     pub upstream: Option<(String, String)>,
     pub stash: Option<String>,
@@ -69,11 +83,12 @@ pub(crate) enum Action {
     CherryPick,
     Revert,
     Continue,
+    Skip,
     Abort,
 }
 
 impl Action {
-    pub const REPOSITORY: [Self; 15] = [
+    pub const REPOSITORY: [Self; 16] = [
         Self::Commit,
         Self::Amend,
         Self::CreateBranch,
@@ -88,6 +103,7 @@ impl Action {
         Self::CherryPick,
         Self::Revert,
         Self::Continue,
+        Self::Skip,
         Self::Abort,
     ];
 
@@ -109,6 +125,7 @@ impl Action {
             Self::CherryPick => "Cherry-pick",
             Self::Revert => "Revert",
             Self::Continue => "Continue",
+            Self::Skip => "Skip commit",
             Self::Abort => "Abort",
         }
     }
@@ -155,6 +172,9 @@ impl Action {
             Self::CherryPick => "Apply this commit's change to the current branch.",
             Self::Revert => "Create a new commit that reverses this commit's change.",
             Self::Continue => "Complete the current operation with the resolved index.",
+            Self::Skip => {
+                "Drop this commit from the replay. Its staged and conflict edits can be lost."
+            }
             Self::Abort => {
                 "Return to the pre-operation state. Edits made while resolving conflicts can be lost."
             }
@@ -163,6 +183,21 @@ impl Action {
 
     pub fn available(self, state: &Status) -> bool {
         let conflicts = state.files.iter().any(|f| f.area == Area::Conflict);
+        if let Some(rebase) = &state.rebase {
+            let unstaged = state
+                .files
+                .iter()
+                .any(|f| matches!(f.area, Area::Untracked | Area::Unstaged));
+            let staged = state.files.iter().any(|f| f.area == Area::Staged);
+            return match self {
+                Self::Abort => true,
+                Self::Skip => !rebase.editing,
+                Self::Continue => !conflicts && !unstaged && (!rebase.editing || !staged),
+                Self::Stage | Self::Unstage => rebase.editing && !conflicts,
+                Self::Amend => rebase.editing && !conflicts && !unstaged,
+                _ => false,
+            };
+        }
         if state.operation.is_some() {
             return state.operation != Some(InProgress::External)
                 && match self {
@@ -192,7 +227,7 @@ impl Action {
             Self::Merge | Self::CherryPick | Self::Revert => {
                 clean && state.head.is_some() && state.branch.is_some()
             }
-            Self::Continue | Self::Abort => false,
+            Self::Continue | Self::Skip | Self::Abort => false,
             Self::Stage | Self::Unstage => true,
         }
     }

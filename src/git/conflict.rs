@@ -87,17 +87,23 @@ pub(crate) fn read(root: &Path, path: &[u8]) -> Result<Snapshot> {
             1024,
         ) && let Some(id) = parse_id(line(&bytes))
         {
-            incoming = Some(format!("{revision} · {}", short(id)));
+            incoming = Some((revision, short(id).to_owned()));
             break;
         }
     }
-    let labels = [
-        format!("Index stage 2 · {current} · {head}"),
-        incoming.map_or_else(
-            || "Index stage 3".into(),
-            |source| format!("Index stage 3 · {source}"),
-        ),
-    ];
+    let labels = match incoming {
+        Some(("REBASE_HEAD", id)) => [
+            format!("Stage 2 · Rebased result · {head}"),
+            format!("Stage 3 · Replay commit · {id}"),
+        ],
+        other => [
+            format!("Index stage 2 · {current} · {head}"),
+            other.map_or_else(
+                || "Index stage 3".into(),
+                |(revision, id)| format!("Index stage 3 · {revision} · {id}"),
+            ),
+        ],
+    };
     Ok(Snapshot {
         path: path.to_vec(),
         stages,
@@ -194,7 +200,7 @@ fn same_operation(
     a: &crate::domain::operations::Status,
     b: &crate::domain::operations::Status,
 ) -> bool {
-    a.head == b.head && a.branch == b.branch && a.operation == b.operation
+    a.head == b.head && a.branch == b.branch && a.operation == b.operation && a.rebase == b.rebase
 }
 
 fn recheck(root: &Path, snapshot: &Snapshot, expected: &str) -> Result<PathBuf> {

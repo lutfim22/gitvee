@@ -305,47 +305,77 @@ impl Resolver {
         let enabled = !self.busy
             && self.document.unsupported.is_none()
             && active.is_some_and(|r| !r.manual && r.source_rows.iter().all(Option::is_some));
+        let labels = self.document.labels.each_ref().map(|label| {
+            if let Some((title, id)) = label.rsplit_once(" · ")
+                && matches!(id.len(), 6 | 12)
+                && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                (title, Some(id))
+            } else {
+                (label.as_str(), None)
+            }
+        });
+        let header_height = if labels.iter().any(|(_, id)| id.is_some()) {
+            80.
+        } else {
+            64.
+        };
         let view = cx.weak_entity();
         div()
             .flex()
             .flex_col()
-            .h(px(64. + rows.clamp(2, 7) as f32 * 25.))
+            .h(px(header_height + rows.clamp(2, 7) as f32 * 25.))
             .flex_shrink_0()
             .rounded_md()
             .overflow_hidden()
             .bg(rgb(0x16212c))
-            .child(
-                div()
-                    .flex()
-                    .children(
-                        self.document
-                            .labels
-                            .iter()
-                            .enumerate()
-                            .map(|(side, label)| {
-                                let short = if side == 0 {
-                                    "Left source"
-                                } else {
-                                    "Right source"
-                                };
-                                div()
-                                    .w(gpui::relative(0.5))
-                                    .flex_shrink_0()
-                                    .min_w_0()
-                                    .p_2()
-                                    .border_r_1()
-                                    .border_color(rgb(0x354555))
-                                    .child(div().text_sm().child(short))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(0x9fbcd5))
-                                            .truncate()
-                                            .child(label.clone()),
-                                    )
-                            }),
-                    ),
-            )
+            .child(div().flex().children(labels.into_iter().enumerate().map(
+                |(side, (label, id))| {
+                    let short = if side == 0 {
+                        "Left source"
+                    } else {
+                        "Right source"
+                    };
+                    let (heading, label) = label
+                        .split_once(" · ")
+                        .filter(|(stage, _)| {
+                            id.is_some() && matches!(*stage, "Stage 2" | "Stage 3")
+                        })
+                        .map_or_else(
+                            || (short.to_owned(), label),
+                            |(stage, label)| (format!("{short} · {stage}"), label),
+                        );
+                    div()
+                        .w(gpui::relative(0.5))
+                        .flex_shrink_0()
+                        .min_w_0()
+                        .p_2()
+                        .border_r_1()
+                        .border_color(rgb(0x354555))
+                        .child(
+                            div()
+                                .text_sm()
+                                .when(id.is_some(), |heading| {
+                                    heading.text_xs().whitespace_nowrap()
+                                })
+                                .child(heading),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x9fbcd5))
+                                .truncate()
+                                .child(label.to_owned()),
+                        )
+                        .children(id.map(|id| {
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x9fbcd5))
+                                .font_family(super::super::MONOSPACE_FONT)
+                                .child(id.to_owned())
+                        }))
+                },
+            )))
             .child(
                 uniform_list("conflict-source-lines", rows.max(1), move |range, _, _| {
                     range

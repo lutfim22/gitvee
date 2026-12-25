@@ -30,6 +30,9 @@ fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
 }
 
 fn main() {
+    if let Some(code) = git::rebase::dispatch() {
+        std::process::exit(code);
+    }
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {

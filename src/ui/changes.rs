@@ -7,12 +7,29 @@ use super::{
     BORDER_COLOR, PANE_COLOR, control,
     diff::{DiffView, PatchSelected},
 };
-use crate::domain::operations::{Action, Area, FileChange, Request, Status};
+use crate::domain::{
+    operations::{Action, Area, FileChange, InProgress, Request, Status},
+    rebase::Plan,
+};
 use gpui::{Context, Entity, IntoElement, Render, Window, div, prelude::*, px, rgb};
 use std::{collections::BTreeMap, sync::Arc};
 use text_field::TextField;
 
 const PAGE: usize = 32;
+
+enum Mutation {
+    Request(Request),
+    Rebase(Plan),
+}
+
+impl Mutation {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Request(request) => request.action.label(),
+            Self::Rebase(_) => "Interactive rebase",
+        }
+    }
+}
 
 pub(super) struct Changes {
     #[cfg(not(target_arch = "wasm32"))]
@@ -43,6 +60,36 @@ impl Changes {
         #[cfg(target_arch = "wasm32")] practice: fixture::Practice,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_panel(
+            #[cfg(not(target_arch = "wasm32"))]
+            root,
+            #[cfg(target_arch = "wasm32")]
+            practice,
+            None,
+            cx,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn new_for_rebase(
+        root: std::path::PathBuf,
+        plan: Plan,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_panel(root, Some(Mutation::Rebase(plan)), cx)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn start_rebase(&mut self, plan: Plan, cx: &mut Context<Self>) {
+        self.run_and_review(Some(Mutation::Rebase(plan)), true, cx);
+    }
+
+    fn new_panel(
+        #[cfg(not(target_arch = "wasm32"))] root: std::path::PathBuf,
+        #[cfg(target_arch = "wasm32")] practice: fixture::Practice,
+        mutation: Option<Mutation>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut panel = Self {
             #[cfg(not(target_arch = "wasm32"))]
             root,
@@ -69,7 +116,8 @@ impl Changes {
             panel.apply_selection(event.0, cx)
         })
         .detach();
-        panel.run(None, cx);
+        let focus = mutation.is_some();
+        panel.run_and_review(mutation, focus, cx);
         panel
     }
 
@@ -103,27 +151,33 @@ impl Changes {
                     | Action::Continue
             )
         });
-        self.run_and_review(request, focus, cx);
+        self.run_and_review(request.map(Mutation::Request), focus, cx);
     }
 
-    fn run_and_review(&mut self, request: Option<Request>, focus: bool, cx: &mut Context<Self>) {
+    fn run_and_review(&mut self, request: Option<Mutation>, focus: bool, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         self.overview();
         #[cfg(target_arch = "wasm32")]
         {
-            self.note = match request {
-                Some(req) => match self.practice.apply(&req) {
-                    Ok(()) => format!(
-                        "{} completed in the practice repository.",
-                        req.action.label()
-                    ),
+            self.note = if let Some(mutation) = request {
+                let label = mutation.label();
+                let outcome = match mutation {
+                    Mutation::Request(req) => self.practice.apply(&req),
+                    Mutation::Rebase(plan) => self.practice.start_rebase(plan),
+                };
+                match outcome {
+                    Ok(()) if self.practice.state.rebase.is_some() => {
+                        "Interactive rebase paused in the practice repository.".into()
+                    }
+                    Ok(()) => format!("{label} completed in the practice repository."),
                     Err(error) => error.into(),
-                },
-                None => String::new(),
+                }
+            } else {
+                String::new()
             };
-            self.state = Some(Arc::new(self.practice.state.clone()));
+            self.apply_status(self.practice.state.clone());
             self.page = 0;
             self.review_conflicts(focus, cx);
         }
@@ -134,17 +188,21 @@ impl Changes {
             self.busy = true;
             self.note = request.as_ref().map_or_else(
                 || "Reading working tree…".into(),
-                |req| format!("Running {}…", req.action.label()),
+                |req| format!("Running {}…", req.label()),
             );
             self.changed |= request.is_some();
             let read = cx.background_executor().spawn(async move {
                 use crate::git::operations::{execute, status};
-                let outcome = request.map(|req| {
-                    expected
-                        .as_deref()
-                        .ok_or("Refresh before running this operation.")
-                        .and_then(|state| execute(&root, state, &req))
-                        .map(|()| req.action)
+                let outcome = request.map(|mutation| {
+                    let label = mutation.label();
+                    match mutation {
+                        Mutation::Request(req) => expected
+                            .as_deref()
+                            .ok_or("Refresh before running this operation.")
+                            .and_then(|state| execute(&root, state, &req)),
+                        Mutation::Rebase(plan) => crate::git::rebase::start(&root, &plan),
+                    }
+                    .map(|()| label)
                 });
                 (outcome, status(&root))
             });
@@ -154,12 +212,17 @@ impl Changes {
                     view.busy = false;
                     view.page = 0;
                     view.note = match outcome {
-                        Some(Ok(action)) => format!("{} completed.", action.label()),
+                        Some(Ok(_))
+                            if status.as_ref().is_ok_and(|status| status.rebase.is_some()) =>
+                        {
+                            "Interactive rebase paused.".into()
+                        }
+                        Some(Ok(label)) => format!("{label} completed."),
                         Some(Err(e)) => e.into(),
                         None => String::new(),
                     };
                     match status {
-                        Ok(state) => view.state = Some(Arc::new(state)),
+                        Ok(state) => view.apply_status(state),
                         Err(e) => {
                             view.state = None;
                             view.note.push_str(&format!(" {e}"));
@@ -172,6 +235,18 @@ impl Changes {
             .detach();
         }
         cx.notify();
+    }
+
+    fn apply_status(&mut self, state: Status) {
+        if self
+            .state
+            .as_ref()
+            .and_then(|previous| previous.rebase.as_ref())
+            != state.rebase.as_ref()
+        {
+            self.drafts.clear();
+        }
+        self.state = Some(Arc::new(state));
     }
 
     fn review_conflicts(&mut self, focus: bool, cx: &mut Context<Self>) {
@@ -513,6 +588,24 @@ impl Changes {
             .child(div().text_lg().child(action.label()))
             .child(action.effect())
             .children(
+                state
+                    .rebase
+                    .as_ref()
+                    .filter(|_| matches!(action, Action::Abort | Action::Skip))
+                    .map(|replay| {
+                        let detail = if action == Action::Abort {
+                            format!(
+                                "Restore {} to {}.",
+                                replay.branch,
+                                &replay.original_tip[..12]
+                            )
+                        } else {
+                            format!("Skip commit {} on {}.", &replay.commit[..12], replay.branch)
+                        };
+                        div().text_sm().text_color(rgb(0xffc585)).child(detail)
+                    }),
+            )
+            .children(
                 action
                     .field()
                     .map(|label| div().text_sm().text_color(rgb(0xa9bdd0)).child(label)),
@@ -634,9 +727,7 @@ impl Changes {
                                 })),
                         )
                         .when(
-                            area != Area::Conflict
-                                && state.operation.is_none()
-                                && !state.files.iter().any(|f| f.area == Area::Conflict),
+                            area != Area::Conflict && Action::Stage.available(state),
                             |row| {
                                 let action = if area == Area::Staged {
                                     Action::Unstage
@@ -754,7 +845,8 @@ impl Render for Changes {
         if self.form.is_none() && !self.menu && Action::Continue.available(&state) {
             let label = match state.operation {
                 Some(crate::domain::operations::InProgress::Merge) => "Continue merge",
-                Some(crate::domain::operations::InProgress::CherryPick) => "Continue cherry-pick",
+                Some(InProgress::CherryPick) => "Continue cherry-pick",
+                Some(InProgress::Rebase) => "Continue rebase",
                 _ => "Continue revert",
             };
             panel = panel.child(
@@ -763,7 +855,9 @@ impl Render for Changes {
                     .py_2()
                     .flex()
                     .gap_2()
-                    .child(div().text_sm().child("All conflicts are staged."))
+                    .when(state.rebase.is_none(), |bar| {
+                        bar.child(div().text_sm().child("All conflicts are staged."))
+                    })
                     .child(
                         control("continue-resolution", label)
                             .bg(rgb(0x2a5470))
@@ -782,6 +876,25 @@ impl Render for Changes {
         }
         if let Some(operation) = state.operation {
             let message = match operation {
+                InProgress::Rebase => {
+                    let progress = state.rebase.as_ref().expect("owned rebase has progress");
+                    let step = &progress.commit[..12];
+                    let guidance = if state.files.iter().any(|file| file.area == Area::Conflict) {
+                        "Resolve and stage the conflicted files before continuing."
+                    } else if state.files.iter().any(|file| file.area == Area::Untracked) {
+                        "Move untracked files to a safe location before continuing."
+                    } else if progress.editing {
+                        "Edit stop. Stage and amend any changes before continuing."
+                    } else if state.files.iter().any(|file| file.area == Area::Unstaged) {
+                        "Review unstaged changes before continuing."
+                    } else {
+                        "The index is ready to continue."
+                    };
+                    format!(
+                        "Rebase {} · Step {}/{} · {step}. {guidance}",
+                        progress.branch, progress.step, progress.total
+                    )
+                }
                 crate::domain::operations::InProgress::External
                     if state.files.iter().any(|file| file.area == Area::Conflict) =>
                 {
