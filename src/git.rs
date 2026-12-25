@@ -2,8 +2,13 @@ mod history;
 mod inspection;
 mod references;
 
-pub(crate) use history::{HistoryPage, MAX_HISTORY_ROWS, PAGE_SIZE, read_history_at};
-pub(crate) use inspection::{read_changes, read_commit, read_file_history, read_patch};
+pub(crate) use history::{
+    HistoryPage, MAX_HISTORY_ROWS, PAGE_SIZE, read_checkout_history, read_history_at,
+};
+pub(crate) use inspection::{
+    StashDetails, UntrackedFiles, read_changes, read_commit, read_file_history, read_patch,
+    read_stash,
+};
 pub(crate) use references::read_references;
 
 use std::{

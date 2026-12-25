@@ -453,6 +453,54 @@ mod operations {
     }
 
     #[test]
+    fn checkout_history_keeps_multiple_stashes_and_their_saved_files_across_branches() {
+        let fixture = Fixture::new();
+        let root = fixture.init();
+        configure(&fixture, &root);
+        fs::write(root.join("tracked.txt"), "original\n").unwrap();
+        fixture.git(&root, &["add", "tracked.txt"]);
+        run_action(&root, Action::Commit, "Base").unwrap();
+        let main = status(&root).unwrap().head.unwrap();
+        fs::write(root.join("tracked.txt"), "modified\n").unwrap();
+        fs::write(root.join("note.txt"), "saved note\n").unwrap();
+        run_action(&root, Action::Stash, "").unwrap();
+        let first = status(&root).unwrap().stash.unwrap();
+        run_action(&root, Action::CreateBranch, "topic").unwrap();
+        fixture.git(&root, &["commit", "--allow-empty", "-m", "Topic base"]);
+        let topic = status(&root).unwrap().head.unwrap();
+        fs::write(root.join("other.txt"), "second stash\n").unwrap();
+        run_action(&root, Action::Stash, "").unwrap();
+        let second = status(&root).unwrap().stash.unwrap();
+        run_action(&root, Action::Switch, "main").unwrap();
+
+        let page = read_checkout_history(&root, Some(&main), PAGE_SIZE).unwrap();
+        assert_eq!(
+            page.commits
+                .iter()
+                .map(|commit| commit.id.as_str())
+                .collect::<Vec<_>>(),
+            [&second, &first, &main]
+        );
+        assert_eq!(page.commits[0].parents, [topic]);
+        assert_eq!(page.commits[1].parents, std::slice::from_ref(&main));
+        let stash = read_stash(&root, &first).unwrap();
+        assert_eq!(stash.detail.parents, [main]);
+        assert_eq!(
+            stash
+                .changes
+                .iter()
+                .map(|file| file.path.as_slice())
+                .collect::<Vec<_>>(),
+            [b"tracked.txt".as_slice(), b"note.txt"]
+        );
+        let saved = stash.untracked.unwrap();
+        assert_eq!(saved.paths, [b"note.txt".to_vec()]);
+        let lines = read_patch(&root, &saved.revision, None, &stash.changes[1]).unwrap();
+        assert_eq!(lines[0].text, "saved note");
+        assert!(status(&root).unwrap().files.is_empty());
+    }
+
+    #[test]
     fn status_requires_the_selected_worktree_root() {
         let fixture = Fixture::new();
         let root = fixture.init();

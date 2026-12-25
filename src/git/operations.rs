@@ -13,9 +13,7 @@ static WRITER: Mutex<()> = Mutex::new(());
 const STALE: &str = "The checkout changed. Refresh and review the operation again.";
 
 fn git(root: &Path) -> Result<std::process::Command> {
-    let mut cmd = command(&find_git().ok_or("Git was not found.")?, root);
-    cmd.arg("--literal-pathspecs");
-    Ok(cmd)
+    Ok(command(&find_git().ok_or("Git was not found.")?, root))
 }
 
 fn metadata_error(error: MetadataError) -> &'static str {
@@ -161,6 +159,7 @@ pub(crate) fn status(root: &Path) -> Result<Status> {
 pub(crate) fn patch(root: &Path, file: &FileChange) -> Result<Vec<crate::editor::DiffLine>> {
     let mut cmd = git(root)?;
     cmd.args([
+        "--literal-pathspecs",
         "diff",
         "--no-ext-diff",
         "--no-textconv",
@@ -289,6 +288,9 @@ pub(crate) fn execute(root: &Path, expected: &Status, request: &Request) -> Resu
                     "This path covers a directory or submodule. Review its entries in Git before staging.",
                 );
             }
+            // Only commands with an explicit file path need literal pathspecs.
+            // Applying it globally prevents stash from cleaning untracked files.
+            cmd.arg("--literal-pathspecs");
             if action == Stage {
                 cmd.args(["add", "-A"]);
             } else if state.head.is_some() {

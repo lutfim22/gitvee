@@ -6,6 +6,7 @@ use super::{Reference, ReferenceKind, References};
 pub(crate) struct CommitRefs {
     pub(crate) refs: Vec<Reference>,
     pub(crate) detached_head: bool,
+    pub(crate) stash: Option<Reference>,
 }
 
 pub(crate) fn group(
@@ -14,9 +15,16 @@ pub(crate) fn group(
 ) -> HashMap<String, CommitRefs> {
     let mut groups = HashMap::<String, CommitRefs>::new();
     for reference in references.into_iter().flat_map(|data| &data.entries) {
-        if let Some(tip) = &reference.tip
-            && priority(reference).is_some()
-        {
+        let Some(tip) = &reference.tip else {
+            continue;
+        };
+        if reference.kind == ReferenceKind::Stash {
+            groups
+                .entry(tip.clone())
+                .or_default()
+                .stash
+                .get_or_insert_with(|| reference.clone());
+        } else if priority(reference).is_some() {
             groups
                 .entry(tip.clone())
                 .or_default()

@@ -93,8 +93,18 @@ impl WorkspaceView {
         })
         .detach();
         cx.subscribe(&history, |view, _, event: &history::CommitSelected, cx| {
+            #[cfg(target_arch = "wasm32")]
+            let fixture = view.repository.read(cx).snapshot(event.0.id, cx);
+            let stash = view.history.read(cx).is_stash(&event.0);
             view.inspection.update(cx, |inspection, cx| {
-                inspection.select_commit(&event.0, event.1, cx)
+                inspection.select_commit(
+                    &event.0,
+                    event.1,
+                    #[cfg(target_arch = "wasm32")]
+                    fixture,
+                    stash,
+                    cx,
+                )
             });
             view.show_details = true;
             view.compact_references = false;
@@ -337,6 +347,7 @@ impl Render for WorkspaceView {
             "References"
         } else {
             match route {
+                Destination::Commit if compact_commit && inspection.stash => "Stash details",
                 Destination::Commit if compact_commit => "Commit details",
                 Destination::Diff if full_diff => "File diff",
                 Destination::FileHistory if full_diff => "File history",

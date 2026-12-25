@@ -13,6 +13,9 @@ use crate::{
 
 use super::{control, diff::DiffView};
 
+#[cfg(target_arch = "wasm32")]
+use super::changes::fixture::FixtureChange;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Destination {
     #[default]
@@ -28,6 +31,8 @@ pub(super) struct InspectionState {
     expanded: bool,
     diff: Entity<DiffView>,
     detail: Option<Rc<CommitDetails>>,
+    untracked: Option<crate::git::UntrackedFiles>,
+    stash: bool,
     files: Rc<Vec<ChangedFile>>,
     file: Option<usize>,
     parent: usize,
@@ -43,6 +48,11 @@ pub(super) struct Inspection {
     pub(super) expanded: bool,
     pub(super) diff: Entity<DiffView>,
     detail: Option<Rc<CommitDetails>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    untracked: Option<crate::git::UntrackedFiles>,
+    pub(super) stash: bool,
+    #[cfg(target_arch = "wasm32")]
+    fixture: Option<FixtureChange>,
     files: Rc<Vec<ChangedFile>>,
     file: Option<usize>,
     parent: usize,
@@ -65,6 +75,11 @@ impl Inspection {
             expanded: false,
             diff,
             detail: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            untracked: None,
+            stash: false,
+            #[cfg(target_arch = "wasm32")]
+            fixture: None,
             files: Rc::default(),
             file: None,
             parent: 0,
@@ -106,6 +121,8 @@ impl Inspection {
             expanded: self.expanded,
             diff: self.diff.clone(),
             detail: self.detail.clone(),
+            untracked: self.untracked.clone(),
+            stash: self.stash,
             files: self.files.clone(),
             file: self.file,
             parent: self.parent,
@@ -127,6 +144,8 @@ impl Inspection {
         self.expanded = state.expanded;
         self.diff = state.diff;
         self.detail = state.detail;
+        self.untracked = state.untracked;
+        self.stash = state.stash;
         self.files = state.files;
         self.file = state.file;
         self.parent = state.parent;
@@ -139,13 +158,21 @@ impl Inspection {
         #[cfg(not(target_arch = "wasm32"))]
         self.advance_request();
         self.detail = None;
+        self.stash = false;
         self.clear_files();
         self.destination = Destination::Graph;
         self.message = "Select a commit in the graph.";
         cx.notify();
     }
 
-    pub(super) fn select_commit(&mut self, commit: &Commit, open: bool, cx: &mut Context<Self>) {
+    pub(super) fn select_commit(
+        &mut self,
+        commit: &Commit,
+        open: bool,
+        #[cfg(target_arch = "wasm32")] fixture: Option<FixtureChange>,
+        stash: bool,
+        cx: &mut Context<Self>,
+    ) {
         let id = commit
             .oid
             .clone()
@@ -167,6 +194,15 @@ impl Inspection {
         } else {
             Destination::Graph
         };
+        self.stash = stash;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.untracked = None;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.fixture = fixture;
+        }
         self.message = "Reading commit…";
         cx.notify();
 
@@ -175,16 +211,25 @@ impl Inspection {
             self.advance_request();
             self.read(
                 move || {
+                    if stash {
+                        let crate::git::StashDetails {
+                            detail,
+                            changes,
+                            untracked,
+                        } = crate::git::read_stash(&root, &id)?;
+                        return Ok((detail, Ok(changes), untracked));
+                    }
                     let details = crate::git::read_commit(&root, &id)?;
                     let files = crate::git::read_changes(
                         &root,
                         &id,
                         details.parents.first().map(String::as_str),
                     );
-                    Ok::<_, crate::git::MetadataError>((details, files))
+                    Ok::<_, crate::git::MetadataError>((details, files, None))
                 },
                 |view, result, _| match result {
-                    Ok((detail, files)) => {
+                    Ok((detail, files, untracked)) => {
+                        view.untracked = untracked;
                         view.detail = Some(Rc::new(detail));
                         view.apply_files(files);
                     }
@@ -199,7 +244,16 @@ impl Inspection {
             id,
             author: commit.author.name.to_string(),
             date: "2026-12-23".into(),
-            message: commit.subject.to_string(),
+            message: {
+                #[cfg(target_arch = "wasm32")]
+                if let Some(fixture) = &self.fixture {
+                    fixture.message.clone()
+                } else {
+                    commit.subject.to_string()
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                commit.subject.to_string()
+            },
             parents: commit
                 .parents
                 .iter()
@@ -227,6 +281,16 @@ impl Inspection {
     }
 
     fn fixture_files(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(fixture) = &self.fixture {
+            self.files = Rc::new(fixture.files.iter().map(|(file, _)| file.clone()).collect());
+            self.message = if self.files.is_empty() {
+                "No changed files."
+            } else {
+                ""
+            };
+            return;
+        }
         let paths = if self.parent == 0 {
             [("src/viewport.toml", 'M'), ("tests/history.rs", 'A')]
         } else {
@@ -358,8 +422,17 @@ impl Inspection {
         cx.notify();
 
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((root, id, base)) = self.comparison() {
+        if let Some((root, mut id, mut base)) = self.comparison() {
             let file = file.clone();
+            if let Some(untracked) = &self.untracked
+                && untracked.paths.contains(&file.path)
+            {
+                id = untracked.revision.clone();
+                base = None;
+                self.diff.update(cx, |diff, _| {
+                    diff.set_comparison("Saved untracked file".into())
+                });
+            }
             self.advance_request();
             self.diff.update(cx, |diff, cx| {
                 diff.show_message(title.clone(), "Reading diff…", cx)
@@ -379,6 +452,15 @@ impl Inspection {
             );
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(fixture) = &self.fixture {
+            if let Some((_, lines)) = fixture.files.get(index) {
+                let lines = lines.clone();
+                self.diff
+                    .update(cx, |diff, cx| diff.show_lines(title, lines, cx));
+            }
+            return;
+        }
         self.diff.update(cx, |diff, cx| {
             if title == "src/viewport.toml" {
                 diff.show_fixture(title, fixture_diff_count(), cx);
@@ -394,6 +476,15 @@ impl Inspection {
         };
         self.destination = Destination::FileHistory;
         self.file_history = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let snapshot = self.stash;
+        #[cfg(target_arch = "wasm32")]
+        let snapshot = self.fixture.is_some();
+        if snapshot {
+            self.file_history = Some(Err("This view contains a saved snapshot of the file."));
+            cx.notify();
+            return;
+        }
         cx.notify();
 
         #[cfg(not(target_arch = "wasm32"))]

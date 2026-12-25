@@ -7,7 +7,10 @@ use gpui::{
 use crate::{
     application::{RepositoryContents, RepositorySession, layout_page, load_repository},
     domain::Reference,
-    git::{Head, MAX_HISTORY_ROWS, OpenError, PAGE_SIZE, Repository, read_history_at},
+    git::{
+        Head, MAX_HISTORY_ROWS, OpenError, PAGE_SIZE, Repository, read_checkout_history,
+        read_history_at,
+    },
 };
 
 use super::{
@@ -336,8 +339,14 @@ impl RepositoryBar {
         cx.notify();
         let tip = scope.tip.clone();
         let limit = scope.limit;
+        let checkout = scope.label == "HEAD";
         let read = cx.background_executor().spawn(async move {
-            read_history_at(&root, tip.as_deref(), limit).and_then(layout_page)
+            let read = if checkout {
+                read_checkout_history
+            } else {
+                read_history_at
+            };
+            read(&root, tip.as_deref(), limit).and_then(layout_page)
         });
         cx.spawn(async move |bar, cx| {
             let result = read.await;
