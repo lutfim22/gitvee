@@ -1,6 +1,7 @@
 pub(crate) mod conflict;
 mod history;
 mod inspection;
+pub(crate) mod rebase;
 mod references;
 
 pub(crate) use history::{

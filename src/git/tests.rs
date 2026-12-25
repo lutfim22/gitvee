@@ -780,3 +780,109 @@ mod operations {
         assert!(run_action(&root, Action::Revert, "--all").is_err());
     }
 }
+
+#[test]
+fn plans_a_linear_range_without_changing_refs_index_or_worktree() {
+    use crate::domain::rebase::Action;
+
+    let fixture = Fixture::new();
+    let repo = fixture.init();
+    let git_dir = repo.join(".git");
+    let path = repo.join("layout.txt");
+    let commit = |text: &str, subject: &str| {
+        fs::write(&path, text).unwrap();
+        fixture.git(&repo, &["add", "layout.txt"]);
+        fixture.git(&repo, &["commit", "-m", subject, "-m", "Original body."]);
+        open_repository(&repo).unwrap().revision.unwrap()
+    };
+
+    let base = commit("base\n", "base");
+    fixture.git(&repo, &["switch", "-c", "topic/éclair"]);
+    let first = commit("first\n", "first");
+    let second = commit("second\n", "second");
+    let before = super::operations::status(&repo).unwrap();
+    let index = fs::read(git_dir.join("index")).unwrap();
+    let branch = fs::read(git_dir.join("refs/heads/topic/éclair")).unwrap();
+    let main = fs::read(git_dir.join("refs/heads/main")).unwrap();
+    let head = fs::read(git_dir.join("HEAD")).unwrap();
+
+    let mut plan = rebase::read_plan(&repo, &base).unwrap();
+    assert_eq!(plan.branch, before.branch.as_deref().unwrap());
+    assert_eq!(plan.tip, second);
+    assert_eq!(plan.base, base);
+    assert_eq!(
+        plan.steps()
+            .iter()
+            .map(|step| step.commit.id.as_str())
+            .collect::<Vec<_>>(),
+        [&first, &second]
+    );
+    assert_eq!(plan.steps()[0].message(), "first\n\nOriginal body.\n");
+    assert_eq!(plan.move_step(1, -1), Some(0));
+    plan.set_action(0, Action::Reword);
+    plan.set_message(0, "Updated commit\n\nNew body.".into());
+    assert!(plan.validate().is_ok());
+    plan.reset();
+    drop(plan);
+
+    assert_eq!(super::operations::status(&repo).unwrap(), before);
+    assert_eq!(fs::read(git_dir.join("index")).unwrap(), index);
+    assert_eq!(
+        fs::read(git_dir.join("refs/heads/topic/éclair")).unwrap(),
+        branch
+    );
+    assert_eq!(fs::read(git_dir.join("refs/heads/main")).unwrap(), main);
+    assert_eq!(fs::read(git_dir.join("HEAD")).unwrap(), head);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+}
+
+#[test]
+fn refuses_dirty_detached_busy_unrelated_and_merge_ranges() {
+    let fixture = Fixture::new();
+    let repo = fixture.init();
+    let head = || open_repository(&repo).unwrap().revision.unwrap();
+    fixture.git(&repo, &["commit", "--allow-empty", "-m", "root"]);
+    let root = head();
+    fixture.git(&repo, &["switch", "-c", "topic"]);
+    fixture.git(&repo, &["commit", "--allow-empty", "-m", "topic change"]);
+    let topic = head();
+    fixture.git(&repo, &["switch", "main"]);
+    fixture.git(&repo, &["commit", "--allow-empty", "-m", "main change"]);
+    let main = head();
+    assert!(
+        rebase::read_plan(&repo, &topic)
+            .unwrap_err()
+            .contains("ancestor")
+    );
+    fs::write(repo.join("notes.txt"), "untracked").unwrap();
+    assert!(
+        rebase::read_plan(&repo, &root)
+            .unwrap_err()
+            .contains("stash")
+    );
+    fs::remove_file(repo.join("notes.txt")).unwrap();
+    fixture.git(&repo, &["switch", "--detach", &main]);
+    assert!(
+        rebase::read_plan(&repo, &root)
+            .unwrap_err()
+            .contains("local branch")
+    );
+    fixture.git(&repo, &["switch", "main"]);
+    fixture.git(&repo, &["bisect", "start"]);
+    assert!(
+        rebase::read_plan(&repo, &root)
+            .unwrap_err()
+            .contains("current Git operation")
+    );
+    fixture.git(&repo, &["bisect", "reset"]);
+    fixture.git(&repo, &["merge", "--no-ff", "-m", "merge topic", "topic"]);
+    assert!(
+        rebase::read_plan(&repo, &root)
+            .unwrap_err()
+            .contains("merge commit")
+    );
+    assert_eq!(
+        rebase::read_plan(&repo, &head()).unwrap_err(),
+        "Choose an ancestor before the branch tip."
+    );
+}
