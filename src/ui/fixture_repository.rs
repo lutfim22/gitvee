@@ -146,11 +146,13 @@ impl FixtureBar {
 
 impl Render for FixtureBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = window.viewport_size().width < px(360.);
         div()
             .id("preview-repositories")
             .role(Role::Group)
             .aria_label("Preview repositories")
             .flex()
+            .flex_wrap()
             .flex_shrink_0()
             .gap_2()
             .when(window.viewport_size().width >= px(550.), |bar| {
@@ -164,6 +166,7 @@ impl Render for FixtureBar {
                 )
             })
             .px_4()
+            .when(compact, |bar| bar.px_2().gap_1())
             .py_2()
             .bg(rgb(0x18202a))
             .border_b_1()
@@ -186,6 +189,7 @@ impl Render for FixtureBar {
                         .h(px(44.0))
                         .rounded_sm()
                         .px_3()
+                        .when(compact, |tab| tab.px_2())
                         .text_sm()
                         .bg(rgb(if self.active == fixture {
                             0x263750
