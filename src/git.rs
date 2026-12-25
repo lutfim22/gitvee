@@ -1,3 +1,4 @@
+pub(crate) mod conflict;
 mod history;
 mod inspection;
 mod references;

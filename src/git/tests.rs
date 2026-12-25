@@ -453,6 +453,103 @@ mod operations {
     }
 
     #[test]
+    fn stages_and_unstages_selected_lines_without_touching_worktree_or_other_hunks() {
+        use crate::editor::patch::Selection;
+        use crate::git::operations::{apply_patch, edit_patch};
+        let fixture = Fixture::new();
+        let root = fixture.init();
+        configure(&fixture, &root);
+        let path = root.join("partial [sample].txt");
+        let original = (1..=24)
+            .map(|i| format!("original {i}\n"))
+            .collect::<String>();
+        fs::write(&path, &original).unwrap();
+        fixture.git(&root, &["add", "--", "partial [sample].txt"]);
+        run_action(&root, Action::Commit, "Base").unwrap();
+        let modified = original
+            .replace("original 2\n", "updated 2\n")
+            .replace("original 22\n", "updated 22\n");
+        fs::write(&path, &modified).unwrap();
+        let before = status(&root).unwrap();
+        let unstaged = &before.files[0];
+        let (lines, patch) = edit_patch(&root, unstaged).unwrap();
+        let patch = patch.unwrap();
+        let row = lines
+            .iter()
+            .position(|line| line.text == "updated 2")
+            .unwrap();
+        apply_patch(&root, &before, unstaged, &patch, Selection::Line(row)).unwrap();
+        let state = status(&root).unwrap();
+        assert_eq!(state.files.len(), 2);
+        let staged = state
+            .files
+            .iter()
+            .find(|file| file.area == Area::Staged)
+            .unwrap();
+        let (lines, staged_patch) = edit_patch(&root, staged).unwrap();
+        assert!(lines.iter().any(|line| line.text == "updated 2"));
+        assert!(!lines.iter().any(|line| line.text == "updated 22"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), modified);
+        apply_patch(
+            &root,
+            &state,
+            staged,
+            &staged_patch.unwrap(),
+            Selection::Hunk(0),
+        )
+        .unwrap();
+        assert_eq!(status(&root).unwrap(), before);
+        fs::write(&path, modified.replace("updated 2", "changed outside")).unwrap();
+        assert!(apply_patch(&root, &before, unstaged, &patch, Selection::Line(row)).is_err());
+    }
+
+    #[test]
+    fn saves_conflict_result_separately_from_staging_and_rejects_external_edits() {
+        use crate::editor::conflict::{Choice, blocks, choose};
+        let fixture = Fixture::new();
+        let root = fixture.init();
+        configure(&fixture, &root);
+        for (index, text) in ["base\n", "topic\n", "main\n"].into_iter().enumerate() {
+            if index == 1 {
+                run_action(&root, Action::CreateBranch, "topic").unwrap();
+            }
+            if index == 2 {
+                run_action(&root, Action::Switch, "main").unwrap();
+            }
+            fs::write(root.join("file"), text).unwrap();
+            fixture.git(&root, &["add", "file"]);
+            run_action(&root, Action::Commit, text).unwrap();
+        }
+        assert!(run_action(&root, Action::Merge, "topic").is_err());
+        let snapshot = crate::git::conflict::read(&root, b"file").unwrap();
+        let doc = &snapshot.document;
+        assert_eq!(
+            doc.sides,
+            [
+                Some("base\n".into()),
+                Some("main\n".into()),
+                Some("topic\n".into())
+            ]
+        );
+        let result = choose(&doc.original, &blocks(&doc.original)[0], Choice::Right);
+        assert!(crate::git::conflict::stage(&root, &snapshot, &doc.original, false).is_err());
+        crate::git::conflict::save(&root, &snapshot, &doc.original, &result).unwrap();
+        assert_eq!(status(&root).unwrap().files[0].area, Area::Conflict);
+        fs::write(root.join("file"), "external edit\n").unwrap();
+        assert!(crate::git::conflict::save(&root, &snapshot, &result, "another draft").is_err());
+        assert!(crate::git::conflict::stage(&root, &snapshot, &result, false).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("file")).unwrap(),
+            "external edit\n"
+        );
+        fs::write(root.join("file"), &result).unwrap();
+        crate::git::conflict::stage(&root, &snapshot, &result, false).unwrap();
+        assert_eq!(status(&root).unwrap().files[0].area, Area::Staged);
+        run_action(&root, Action::Continue, "").unwrap();
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "topic\n");
+    }
+
+    #[test]
     fn checkout_history_keeps_multiple_stashes_and_their_saved_files_across_branches() {
         let fixture = Fixture::new();
         let root = fixture.init();

@@ -9,10 +9,10 @@ use crate::domain::operations::{Action, Area, FileChange, InProgress, Request, S
 const LIMIT: u64 = 1024 * 1024;
 type Result<T> = std::result::Result<T, &'static str>;
 // One process-wide writer also covers multiple tabs pointing at linked worktrees.
-static WRITER: Mutex<()> = Mutex::new(());
-const STALE: &str = "The checkout changed. Refresh and review the operation again.";
+pub(super) static WRITER: Mutex<()> = Mutex::new(());
+pub(super) const STALE: &str = "The checkout changed. Refresh and review the operation again.";
 
-fn git(root: &Path) -> Result<std::process::Command> {
+pub(super) fn git(root: &Path) -> Result<std::process::Command> {
     Ok(command(&find_git().ok_or("Git was not found.")?, root))
 }
 
@@ -156,7 +156,13 @@ pub(crate) fn status(root: &Path) -> Result<Status> {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn patch(root: &Path, file: &FileChange) -> Result<Vec<crate::editor::DiffLine>> {
+    let bytes = patch_bytes(root, file)?;
+    super::inspection::parse_patch(&bytes).map_err(metadata_error)
+}
+
+fn patch_bytes(root: &Path, file: &FileChange) -> Result<Vec<u8>> {
     let mut cmd = git(root)?;
     cmd.args([
         "--literal-pathspecs",
@@ -165,6 +171,11 @@ pub(crate) fn patch(root: &Path, file: &FileChange) -> Result<Vec<crate::editor:
         "--no-textconv",
         "--no-color",
         "--no-renames",
+        "--unified=3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-indent-heuristic",
+        "--diff-algorithm=myers",
     ]);
     if file.area == Area::Untracked {
         let path = parse_path(&file.path).map_err(|_| STALE)?;
@@ -188,9 +199,81 @@ pub(crate) fn patch(root: &Path, file: &FileChange) -> Result<Vec<crate::editor:
         cmd.arg("--")
             .arg(parse_path(&file.path).map_err(|_| STALE)?);
     }
-    let bytes = super::read_bounded(&mut cmd, LIMIT, file.area == Area::Untracked)
-        .map_err(metadata_error)?;
-    super::inspection::parse_patch(&bytes).map_err(metadata_error)
+    super::read_bounded(&mut cmd, LIMIT, file.area == Area::Untracked).map_err(metadata_error)
+}
+
+pub(crate) fn edit_patch(
+    root: &Path,
+    file: &FileChange,
+) -> Result<(
+    Vec<crate::editor::DiffLine>,
+    Option<crate::editor::patch::native::Patch>,
+)> {
+    let raw = patch_bytes(root, file)?;
+    let lines = super::inspection::parse_patch(&raw).map_err(metadata_error)?;
+    let patch = if file.code == 'M' && matches!(file.area, Area::Unstaged | Area::Staged) {
+        crate::editor::patch::native::Patch::parse(raw)
+    } else {
+        None
+    };
+    Ok((lines, patch))
+}
+
+pub(crate) fn apply_patch(
+    root: &Path,
+    expected: &Status,
+    file: &FileChange,
+    patch: &crate::editor::patch::native::Patch,
+    selection: crate::editor::patch::Selection,
+) -> Result<()> {
+    use std::io::Write;
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| "Restart GitVee to recover the operation lock.")?;
+    if status(root)? != *expected
+        || !expected.files.contains(file)
+        || expected.operation.is_some()
+        || expected
+            .files
+            .iter()
+            .any(|file| file.area == Area::Conflict)
+        || patch_bytes(root, file)? != patch.raw
+    {
+        return Err("The file or index changed. Reopen the diff before staging.");
+    }
+    let bytes = patch
+        .select(selection, file.area == Area::Staged)
+        .ok_or("Select a changed line or hunk.")?;
+    let mut cmd = git(root)?;
+    let mut child = cmd
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args([
+            "apply",
+            "--cached",
+            "--unidiff-zero",
+            "--whitespace=nowarn",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not start Git.")?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or("Could not write the patch.")
+        .and_then(|mut input| {
+            input
+                .write_all(&bytes)
+                .map_err(|_| "Could not write the patch.")
+        });
+    let result = child.wait().map_err(|_| "Could not read Git's result.")?;
+    written?;
+    if !result.success() {
+        return Err("Git could not apply this selection. Reopen the diff to review the index.");
+    }
+    Ok(())
 }
 
 // Git's sequencer can replace ignored files when applying a tree. Check both

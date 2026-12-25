@@ -26,6 +26,9 @@ pub(in crate::ui) struct Practice {
     snapshots: BTreeMap<usize, FixtureChange>,
     next: u64,
     remote_branches: BTreeMap<String, String>,
+    layout_index: Option<u8>,
+    layout_head: u8,
+    pub resolution: Option<String>,
 }
 
 impl Default for Practice {
@@ -65,6 +68,9 @@ impl Default for Practice {
             tags: BTreeMap::new(),
             commits: synthetic_commits(128),
             merge_parent: None,
+            layout_index: None,
+            layout_head: 0,
+            resolution: None,
             stashes: Vec::new(),
             snapshots: BTreeMap::new(),
             next: 129,
@@ -94,6 +100,48 @@ impl Practice {
             _ => String::new(),
         }
     }
+    pub fn partial_stage(
+        &mut self,
+        file: &FileChange,
+        selection: crate::editor::patch::Selection,
+    ) -> Result<(), &'static str> {
+        use crate::editor::patch::Selection::*;
+        if file.path != b"src/layout.rs" || file.code != 'M' {
+            return Err("This practice file supports whole-file staging.");
+        }
+        let mut bits = self.layout_index.unwrap_or(0);
+        match selection {
+            Hunk(_) => bits = if file.area == Area::Staged { 0 } else { 3 },
+            Line(index) => {
+                let visible = if file.area == Area::Staged {
+                    self.layout_head ^ bits
+                } else {
+                    3 ^ bits
+                };
+                let bit = (0..2)
+                    .filter(|&bit| visible & (1 << bit) != 0)
+                    .nth(index)
+                    .ok_or("Choose a changed line.")?;
+                bits ^= 1 << bit;
+            }
+        }
+        self.layout_index = Some(bits);
+        self.state.files.retain(|row| row.path != file.path);
+        for (present, area) in [
+            (bits != self.layout_head, Area::Staged),
+            (bits != 3, Area::Unstaged),
+        ] {
+            if present {
+                self.state.files.push(FileChange {
+                    path: file.path.clone(),
+                    area,
+                    code: 'M',
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn patch(&self, file: &FileChange) -> Vec<DiffLine> {
         let (old, new) = match file.path.as_slice() {
             b"src/layout.rs" => ("const GAP: u8 = 4;", "const GAP: u8 = 8;"),
@@ -115,6 +163,21 @@ impl Practice {
             change: Change::Added,
             text: new.into(),
         });
+        if let Some(bits) = self.layout_index
+            && file.path == b"src/layout.rs"
+            && file.area != Area::Conflict
+        {
+            let include = if file.area == Area::Staged {
+                self.layout_head ^ bits
+            } else {
+                3 ^ bits
+            };
+            return lines
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, line)| (include & (1 << index) != 0).then_some(line))
+                .collect();
+        }
         lines
     }
     pub fn empty() -> Self {
@@ -131,6 +194,9 @@ impl Practice {
             next: 1,
             remote_branches: BTreeMap::new(),
             merge_parent: None,
+            layout_index: None,
+            layout_head: 0,
+            resolution: None,
         }
     }
 
@@ -359,6 +425,14 @@ impl Practice {
         }
         match action {
             Stage | Unstage => {
+                if self.layout_index.is_some()
+                    && let Some(file) = req
+                        .file
+                        .as_ref()
+                        .filter(|file| file.path == b"src/layout.rs")
+                {
+                    return self.partial_stage(file, crate::editor::patch::Selection::Hunk(0));
+                }
                 let row = self
                     .state
                     .files
@@ -380,6 +454,9 @@ impl Practice {
             }
             Commit | Amend => {
                 self.record(arg.trim(), action == Amend, None)?;
+                if let Some(index) = self.layout_index {
+                    self.layout_head = index;
+                }
                 self.state.files.retain(|row| row.area != Area::Staged);
             }
             CreateBranch => {
@@ -406,7 +483,10 @@ impl Practice {
                 self.tags
                     .insert(arg.clone(), self.state.head.clone().unwrap_or_default());
             }
-            Stash => self.stash_changes()?,
+            Stash => {
+                self.stash_changes()?;
+                self.layout_index = None;
+            }
             ApplyStash => {
                 self.state.files = self
                     .stashes
@@ -444,6 +524,7 @@ impl Practice {
                         .branches
                         .get(arg)
                         .and_then(|target| commit_number(target));
+                    self.resolution = None;
                     self.state.operation = Some(InProgress::Merge);
                     self.state.files = vec![FileChange {
                         path: b"src/layout.rs".to_vec(),
@@ -492,12 +573,22 @@ impl Practice {
                     self.record(subject, false, self.merge_parent)?;
                 }
                 self.merge_parent = None;
+                self.resolution = None;
                 self.state.files.clear();
                 self.state.operation = None;
             }
         }
         Ok(())
     }
+    pub fn conflict(&self) -> crate::editor::conflict::Conflict {
+        crate::editor::conflict::Conflict{
+            sides:[Some("const GAP: u8 = 4;\n".into()),Some("const GAP: u8 = 8;\n".into()),Some("const GAP: u8 = 12;\n".into())],
+            labels:["Stage 2 · main".into(),"Stage 3 · feature/history".into()],
+            original:"<<<<<<< HEAD\nconst GAP: u8 = 8;\n||||||| base\nconst GAP: u8 = 4;\n=======\nconst GAP: u8 = 12;\n>>>>>>> feature/history\n".into(),
+            unsupported:None,
+        }
+    }
+
     pub fn resolve(&mut self) {
         if self.state.operation.is_some() {
             for file in &mut self.state.files {
