@@ -10,6 +10,7 @@ pub(super) struct TextField {
     focus: FocusHandle,
     selection: Range<usize>,
     marked: Option<Range<usize>>,
+    multiline: bool,
 }
 
 impl TextField {
@@ -21,7 +22,21 @@ impl TextField {
             focus: cx.focus_handle().tab_stop(true),
             selection: end..end,
             marked: None,
+            multiline: false,
         }
+    }
+
+    pub fn multiline(mut self) -> Self {
+        self.multiline = true;
+        self
+    }
+
+    pub fn set_value(&mut self, value: String, cx: &mut Context<Self>) {
+        self.value = value;
+        let end = self.value.encode_utf16().count();
+        self.selection = end..end;
+        self.marked = None;
+        cx.notify();
     }
 
     fn byte(&self, offset: usize) -> usize {
@@ -41,7 +56,10 @@ impl TextField {
             .unwrap_or_else(|| self.selection.clone());
         let start = self.byte(target.start);
         let end = self.byte(target.end).max(start);
-        if self.value.len() - (end - start) + text.len() > 8192 || text.contains('\0') {
+        if self.value.len() - (end - start) + text.len()
+            > if self.multiline { 256 * 1024 } else { 8192 }
+            || text.contains('\0')
+        {
             return None;
         }
         let offset = self.value[..start].encode_utf16().count();
@@ -173,6 +191,14 @@ impl Render for TextField {
                         "a" if k.modifiers.control || k.modifiers.platform => {
                             field.selection = 0..field.value.encode_utf16().count()
                         }
+                        "enter" if field.multiline => {
+                            let newline = if field.value.contains("\r\n") {
+                                "\r\n"
+                            } else {
+                                "\n"
+                            };
+                            field.insert(None, newline);
+                        }
                         "backspace" | "delete" => {
                             let mut range = field.selection.clone();
                             if range.is_empty() && k.key == "backspace" {
@@ -216,6 +242,9 @@ impl Render for TextField {
                     cx.notify();
                 }),
             )
+            .when(self.multiline, |view| {
+                view.font_family(super::super::MONOSPACE_FONT).text_sm()
+            })
             .child(text)
             .child(
                 canvas(

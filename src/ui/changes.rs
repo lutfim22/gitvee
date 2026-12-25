@@ -1,8 +1,12 @@
 #[cfg(target_arch = "wasm32")]
 pub(super) mod fixture;
+mod resolver;
 mod text_field;
 
-use super::{BORDER_COLOR, PANE_COLOR, control, diff::DiffView};
+use super::{
+    BORDER_COLOR, PANE_COLOR, control,
+    diff::{DiffView, PatchSelected},
+};
 use crate::domain::operations::{Action, Area, FileChange, Request, Status};
 use gpui::{Context, Entity, IntoElement, Render, Window, div, prelude::*, px, rgb};
 use std::sync::Arc;
@@ -26,6 +30,9 @@ pub(super) struct Changes {
     remote: String,
     selected: Option<FileChange>,
     diff: Entity<DiffView>,
+    resolver: Option<Entity<resolver::Resolver>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    patch: Option<crate::editor::patch::native::Patch>,
     page: usize,
 }
 
@@ -51,8 +58,15 @@ impl Changes {
             remote: String::new(),
             selected: None,
             diff: cx.new(DiffView::new),
+            resolver: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            patch: None,
             page: 0,
         };
+        cx.subscribe(&panel.diff, |panel, _, event: &PatchSelected, cx| {
+            panel.apply_selection(event.0, cx)
+        })
+        .detach();
         panel.run(None, cx);
         panel
     }
@@ -72,6 +86,7 @@ impl Changes {
         self.form = None;
         self.input = None;
         self.selected = None;
+        self.resolver = None;
     }
 
     fn run(&mut self, request: Option<Request>, cx: &mut Context<Self>) {
@@ -142,29 +157,64 @@ impl Changes {
 
     fn open_file(&mut self, file: FileChange, cx: &mut Context<Self>) {
         self.selected = Some(file.clone());
+        if file.area == Area::Conflict {
+            self.open_conflict(file, cx);
+            return;
+        }
+        self.resolver = None;
         let title = String::from_utf8_lossy(&file.path).into_owned();
         self.diff
             .update(cx, |v, _| v.set_comparison(format!("{:?}", file.area)));
         #[cfg(target_arch = "wasm32")]
         self.diff.update(cx, |v, cx| {
-            v.show_lines(title, self.practice.patch(&file), cx)
+            v.show_lines(title, self.practice.patch(&file), cx);
+            if file.path == b"src/layout.rs" && file.code == 'M' {
+                v.enable_staging(
+                    if file.area == Area::Staged {
+                        "Unstage"
+                    } else {
+                        "Stage"
+                    },
+                    cx,
+                );
+            }
         });
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.busy = true;
+            self.patch = None;
             self.diff.update(cx, |v, cx| {
                 v.show_message(title.clone(), "Reading diff…", cx)
             });
             let root = self.root.clone();
+            let label = if file.area == Area::Staged {
+                "Unstage"
+            } else {
+                "Stage"
+            };
             let read = cx
                 .background_executor()
-                .spawn(async move { crate::git::operations::patch(&root, &file) });
+                .spawn(async move { crate::git::operations::edit_patch(&root, &file) });
             cx.spawn(async move |view, cx| {
                 let patch = read.await;
                 let _ = view.update(cx, |view, cx| {
                     view.busy = false;
                     view.diff.update(cx, |v, cx| match patch {
-                        Ok(lines) => v.show_lines(title, lines, cx),
+                        Ok((lines, patch)) => {
+                            v.show_lines(title, lines, cx);
+                            view.patch = patch;
+                            if view.patch.is_some()
+                                && view.state.as_ref().is_some_and(|status| {
+                                    status.operation.is_none()
+                                        && !status
+                                            .files
+                                            .iter()
+                                            .any(|file| file.area == Area::Conflict)
+                                })
+                            {
+                                v.enable_staging(label, cx);
+                            }
+                        }
                         Err(e) => v.show_message(title, e, cx),
                     });
                     cx.notify();
@@ -173,6 +223,131 @@ impl Changes {
             .detach();
         }
         cx.notify();
+    }
+
+    pub(super) fn can_leave(&self, cx: &gpui::App) -> bool {
+        !self.busy
+            && self
+                .resolver
+                .as_ref()
+                .is_none_or(|resolver| resolver.read(cx).can_leave(cx))
+    }
+
+    fn apply_selection(
+        &mut self,
+        selection: crate::editor::patch::Selection,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(file), false) = (self.selected.clone(), self.busy) else {
+            return;
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            let outcome = self.practice.partial_stage(&file, selection);
+            self.run(None, cx);
+            self.note =
+                outcome.map_or_else(str::to_owned, |()| "Updated the practice index.".into());
+            cx.notify();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (Some(patch), Some(expected)) = (self.patch.take(), self.state.clone()) else {
+                return;
+            };
+            self.busy = true;
+            self.changed = true;
+            self.overview();
+            self.note = "Updating the index…".into();
+            cx.notify();
+            let root = self.root.clone();
+            let task = cx.background_executor().spawn(async move {
+                let result =
+                    crate::git::operations::apply_patch(&root, &expected, &file, &patch, selection);
+                (result, crate::git::operations::status(&root))
+            });
+            cx.spawn(async move |view, cx| {
+                let (result, status) = task.await;
+                let _ = view.update(cx, |view, cx| {
+                    view.busy = false;
+                    view.state = status.ok().map(Arc::new);
+                    view.note = result.map_or_else(str::to_owned, |()| "Updated the index.".into());
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn open_conflict(&mut self, file: FileChange, cx: &mut Context<Self>) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut doc = self.practice.conflict();
+            if let Some(saved) = self.practice.resolution.as_ref() {
+                doc.original = saved.clone();
+            }
+            let resolver = cx.new(|cx| resolver::Resolver::new(file.path, doc, cx));
+            self.attach_resolver(resolver, cx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.busy = true;
+            self.note = "Reading conflict stages…".into();
+            let root = self.root.clone();
+            let path = file.path.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { crate::git::conflict::read(&root, &path) });
+            cx.spawn(async move |view, cx| {
+                let snapshot = task.await;
+                let _ = view.update(cx, |view, cx| {
+                    view.busy = false;
+                    view.note.clear();
+                    match snapshot {
+                        Ok(snapshot) => {
+                            let root = view.root.clone();
+                            let resolver =
+                                cx.new(|cx| resolver::Resolver::new(file.path, root, snapshot, cx));
+                            view.attach_resolver(resolver, cx);
+                        }
+                        Err(error) => {
+                            view.selected = None;
+                            view.note = error.into();
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn attach_resolver(&mut self, resolver: Entity<resolver::Resolver>, cx: &mut Context<Self>) {
+        cx.subscribe(
+            &resolver,
+            |panel, _, event: &resolver::ResolutionEvent, cx| match event {
+                #[cfg(not(target_arch = "wasm32"))]
+                resolver::ResolutionEvent::Refreshed => {
+                    panel.changed = true;
+                    panel.run(None, cx);
+                }
+                resolver::ResolutionEvent::Staged => {
+                    #[cfg(target_arch = "wasm32")]
+                    panel.practice.resolve();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        panel.changed = true;
+                    }
+                    panel.run(None, cx);
+                }
+                #[cfg(target_arch = "wasm32")]
+                resolver::ResolutionEvent::Saved(text) => {
+                    panel.practice.resolution = Some(text.clone());
+                }
+            },
+        )
+        .detach();
+        self.resolver = Some(resolver);
     }
 
     fn choose(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -434,31 +609,37 @@ impl Render for Changes {
                 .child(
                     control("back-files", "Back to changes").on_click(cx.listener(
                         |v, _, _, cx| {
-                            if !v.busy {
+                            if v.can_leave(cx) {
                                 v.selected = None;
+                                v.resolver = None;
                                 cx.notify();
                             }
                         },
                     )),
                 )
-                .child(div().flex_1().min_h_0().child(self.diff.clone()));
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .children(self.resolver.clone())
+                        .when(self.resolver.is_none() && !self.busy, |body| {
+                            body.child(self.diff.clone())
+                        }),
+                );
         }
         if let Some(operation) = state.operation {
             let message = match operation {
                 crate::domain::operations::InProgress::External => {
                     "Finish the existing Git operation in your Git tool, then refresh.".to_owned()
                 }
-                _ if state.files.iter().any(|f| f.area == Area::Conflict) => format!(
-                    "{operation:?} in progress · Resolve and stage conflicts in your Git tool, then refresh."
-                ),
+                _ if state.files.iter().any(|f| f.area == Area::Conflict) => {
+                    format!("{operation:?} in progress · Select a conflicted file to resolve it.")
+                }
                 _ => format!("{operation:?} in progress · Open Actions to continue or abort."),
             };
             panel = panel.child(div().px_3().py_2().text_sm().child(message));
         } else if state.files.iter().any(|f| f.area == Area::Conflict) {
-            panel =
-                panel.child(div().p_2().child(
-                    "Resolve conflicts and stage the files in your Git tool, then refresh.",
-                ));
+            panel = panel.child(div().p_2().child("Select a conflicted file to resolve it."));
         }
         if self.menu {
             return panel
@@ -525,19 +706,6 @@ impl Render for Changes {
                     })),
                 )
             });
-        #[cfg(target_arch = "wasm32")]
-        let toolbar =
-            toolbar.when(
-                state.operation.is_some() && state.files.iter().any(|f| f.area == Area::Conflict),
-                |bar| {
-                    bar.child(control("resolve-practice", "Simulate resolution").on_click(
-                        cx.listener(|v, _, _, cx| {
-                            v.practice.resolve();
-                            v.run(None, cx);
-                        }),
-                    ))
-                },
-            );
         panel.child(toolbar).child(self.file_rows(&state, cx))
     }
 }

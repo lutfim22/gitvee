@@ -77,3 +77,6 @@ mod tests {
         assert_eq!((last.old, last.new), (Some(90_000), Some(90_000)));
     }
 }
+
+pub(crate) mod conflict;
+pub(crate) mod patch;

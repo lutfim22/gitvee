@@ -189,7 +189,11 @@ impl WorkspaceView {
     }
 
     fn close_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.changes.as_ref().is_some_and(|view| view.read(cx).busy) {
+        if self
+            .changes
+            .as_ref()
+            .is_some_and(|view| !view.read(cx).can_leave(cx))
+        {
             return;
         }
         let panel = self.changes.take();
