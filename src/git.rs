@@ -2,7 +2,7 @@ mod history;
 mod inspection;
 mod references;
 
-pub(crate) use history::{HistoryPage, MAX_HISTORY_ROWS, PAGE_SIZE, read_history, read_history_at};
+pub(crate) use history::{HistoryPage, MAX_HISTORY_ROWS, PAGE_SIZE, read_history_at};
 pub(crate) use inspection::{read_changes, read_commit, read_file_history, read_patch};
 pub(crate) use references::read_references;
 
@@ -238,6 +238,9 @@ fn parse_path(bytes: &[u8]) -> Result<PathBuf, OpenError> {
         .map(PathBuf::from)
         .map_err(|_| OpenError::ReadFailed)
 }
+
+#[cfg(test)]
+use history::read_history;
 
 pub(crate) mod operations;
 #[cfg(test)]

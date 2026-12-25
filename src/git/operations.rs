@@ -29,15 +29,11 @@ fn read(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     read_metadata(git(root)?.args(args), LIMIT).map_err(metadata_error)
 }
 
-pub(crate) fn status(root: &Path) -> Result<Status> {
-    let repo = open_repository(root).map_err(|_| "The working tree is unavailable.")?;
-    // Git for Windows can expand the runner's short directory names. Accept
-    // equivalent roots but still reject a directory inside another worktree.
-    if repo.root != root
-        && repo.root.canonicalize().map_err(|_| STALE)? != root.canonicalize().map_err(|_| STALE)?
-    {
-        return Err(STALE);
-    }
+pub(crate) fn working_tree_count(root: &Path) -> Result<usize> {
+    Ok(crate::domain::operations::changed_paths(&read_files(root)?))
+}
+
+fn read_files(root: &Path) -> Result<Vec<FileChange>> {
     let data = read(
         root,
         &[
@@ -77,6 +73,19 @@ pub(crate) fn status(root: &Path) -> Result<Status> {
             }
         }
     }
+    Ok(files)
+}
+
+pub(crate) fn status(root: &Path) -> Result<Status> {
+    let repo = open_repository(root).map_err(|_| "The working tree is unavailable.")?;
+    // Git for Windows can expand the runner's short directory names. Accept
+    // equivalent roots but still reject a directory inside another worktree.
+    if repo.root != root
+        && repo.root.canonicalize().map_err(|_| STALE)? != root.canonicalize().map_err(|_| STALE)?
+    {
+        return Err(STALE);
+    }
+    let files = read_files(root)?;
     let git_dir =
         parse_path(line(&read(root, &["rev-parse", "--absolute-git-dir"])?)).map_err(|_| STALE)?;
     let operation = if ["rebase-merge", "rebase-apply", "BISECT_START", "sequencer"]

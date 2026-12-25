@@ -10,7 +10,7 @@ use crate::{
         Reference, ReferenceKind, References,
         graph_refs::{self, CommitRefs},
     },
-    graph::{Commit, History, Row, Segment, synthetic_commits},
+    graph::{Commit, History, Row, Segment},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -36,6 +36,9 @@ const AUTHOR_WIDTH: f32 = 156.0;
 
 type ReferenceLabels = Arc<HashMap<String, CommitRefs>>;
 
+pub(super) struct WorkingTreeSelected;
+impl EventEmitter<WorkingTreeSelected> for HistoryView {}
+
 pub(super) struct CommitSelected(pub(super) Commit, pub(super) bool);
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct MoreHistory;
@@ -48,6 +51,7 @@ pub(super) struct HistoryState {
     reference_labels: ReferenceLabels,
     truncated: bool,
     selected: Option<usize>,
+    working_tree: usize,
     scroll: ViewportScroll,
     scope: String,
 }
@@ -57,6 +61,7 @@ impl EventEmitter<CommitSelected> for HistoryView {}
 pub(crate) struct HistoryView {
     open_refs: Option<String>,
     selected: Option<usize>,
+    working_tree: usize,
     history: Option<Result<Arc<History>, &'static str>>,
     reference_labels: ReferenceLabels,
     local: bool,
@@ -88,6 +93,7 @@ impl HistoryView {
         focus.focus(window, cx);
         Self {
             selected: None,
+            working_tree: 0,
             open_refs: None,
             reference_labels: Arc::default(),
             history: None,
@@ -115,13 +121,14 @@ impl HistoryView {
         self.local = true;
         self.scope = scope;
         self.truncated = result.as_ref().is_ok_and(|history| history.truncated);
-        self.history = Some(
+        self.replace_history(
             result
                 .map(|history| history.graph)
                 .map_err(|error| match error {
                     MetadataError::OutputLimit => "Git history exceeds the preview size limit.",
                     _ => "Could not read commit history. Reopen the repository to try again.",
                 }),
+            keep_position,
         );
         cx.notify();
     }
@@ -139,6 +146,7 @@ impl HistoryView {
             reference_labels: self.reference_labels.clone(),
             truncated: self.truncated,
             selected: self.selected,
+            working_tree: self.working_tree,
             scroll: self.scroll.clone(),
             scope: self.scope.clone(),
         }
@@ -152,6 +160,7 @@ impl HistoryView {
         self.local = true;
         self.truncated = state.truncated;
         self.selected = state.selected;
+        self.working_tree = state.working_tree;
         self.scroll = state.scroll;
         self.scope = state.scope;
         self.paging = false;
@@ -159,14 +168,15 @@ impl HistoryView {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(super) fn fixture(window: &mut Window, cx: &mut Context<Self>, count: usize) -> Self {
+    pub(super) fn fixture(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
         Self {
             selected: None,
+            working_tree: 0,
             open_refs: None,
             reference_labels: Arc::default(),
-            history: Some(layout_fixture(count).map(Arc::new)),
+            history: None,
             local: false,
             scope: "HEAD".into(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -177,11 +187,73 @@ impl HistoryView {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(super) fn show_fixture(&mut self, count: usize, cx: &mut Context<Self>) {
-        self.selected = None;
-        self.history = Some(layout_fixture(count).map(Arc::new));
-        self.scroll.reset();
+    pub(super) fn show_fixture(
+        &mut self,
+        graph: Arc<History>,
+        keep_position: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !keep_position {
+            self.selected = None;
+            self.working_tree = 0;
+            self.scroll.reset();
+        }
+        self.replace_history(Ok(graph), keep_position);
         cx.notify();
+    }
+
+    pub(super) fn set_working_tree(&mut self, count: usize, cx: &mut Context<Self>) {
+        let before = self.leading_rows();
+        self.working_tree = count;
+        let shift = self.leading_rows() as f32 - before as f32;
+        self.shift_scroll(shift);
+        cx.notify();
+    }
+
+    fn leading_rows(&self) -> usize {
+        usize::from(self.working_tree > 0 && self.scope == "HEAD")
+    }
+
+    pub(super) fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    fn replace_history(
+        &mut self,
+        replacement: Result<Arc<History>, &'static str>,
+        keep_position: bool,
+    ) {
+        if keep_position && let (Some(Ok(old)), Ok(new)) = (&self.history, &replacement) {
+            let old_rows = old.rows_in(0..old.len());
+            let new_rows = new.rows_in(0..new.len());
+            let position = |index| {
+                let row: &Row = old_rows.get(index)?;
+                new_rows.iter().position(|candidate| match &row.commit.oid {
+                    Some(oid) => candidate.commit.oid.as_ref() == Some(oid),
+                    None => candidate.commit.id == row.commit.id,
+                })
+            };
+            self.selected = self.selected.and_then(position);
+            let offset = self.scroll.list.0.borrow().base_handle.offset().y;
+            let index = ((-f32::from(offset) / ROW_HEIGHT).max(0.) as usize)
+                .saturating_sub(self.leading_rows());
+            if let Some(replacement) = position(index) {
+                self.shift_scroll(replacement as f32 - index as f32);
+            }
+        } else {
+            self.selected = None;
+        }
+        self.history = Some(replacement);
+    }
+
+    fn shift_scroll(&self, rows: f32) {
+        let state = self.scroll.list.0.borrow();
+        let mut offset = state.base_handle.offset();
+        // Keep the latest row visible at the top. Below it, preserve the same commit.
+        if offset.y < px(0.) && rows != 0. {
+            offset.y = (offset.y - px(rows * ROW_HEIGHT)).min(px(0.));
+            state.base_handle.set_offset(offset);
+        }
     }
 
     pub(super) fn back_to_top(&self, window: &mut Window) {
@@ -214,7 +286,7 @@ impl HistoryView {
         if let Some(index) = index {
             self.scroll
                 .list
-                .scroll_to_item(index, gpui::ScrollStrategy::Center);
+                .scroll_to_item(index + self.leading_rows(), gpui::ScrollStrategy::Center);
             self.select(index, false, cx);
         }
         index.is_some()
@@ -239,7 +311,7 @@ impl HistoryView {
         };
         self.scroll
             .list
-            .scroll_to_item(index, gpui::ScrollStrategy::Top);
+            .scroll_to_item(index + self.leading_rows(), gpui::ScrollStrategy::Top);
         self.select(index, open, cx);
         true
     }
@@ -257,8 +329,10 @@ impl HistoryView {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn layout_fixture(count: usize) -> Result<History, &'static str> {
-    History::layout(synthetic_commits(count)).map_err(|_| "Could not lay out the fixture.")
+    History::layout(crate::graph::synthetic_commits(count))
+        .map_err(|_| "Could not lay out the fixture.")
 }
 
 impl gpui::Focusable for HistoryView {
@@ -287,8 +361,13 @@ impl Render for HistoryView {
             None => "Building synthetic history…".into(),
         };
 
+        let working_tree = if self.leading_rows() > 0 {
+            self.working_tree
+        } else {
+            0
+        };
         let content = match &self.history {
-            Some(Ok(history)) if history.len() == 0 => div()
+            Some(Ok(history)) if history.len() == 0 && working_tree == 0 => div()
                 .p_6()
                 .child(if self.local {
                     "This checkout has no commits yet."
@@ -299,11 +378,11 @@ impl Render for HistoryView {
             Some(Ok(history)) => render_history(
                 Arc::clone(history),
                 &self.scroll,
-                compact,
-                window.viewport_size().width < px(550.),
+                (compact, window.viewport_size().width < px(550.)),
                 self.reference_labels.clone(),
                 self.selected,
                 cx.weak_entity(),
+                working_tree,
             ),
             Some(Err(message)) => div().p_6().child(*message).into_any_element(),
             None => div().into_any_element(),
@@ -440,13 +519,13 @@ struct HistoryColumns {
 fn render_history(
     history: Arc<History>,
     scroll: &ViewportScroll,
-    compact: bool,
-    narrow: bool,
+    (compact, narrow): (bool, bool),
     reference_labels: ReferenceLabels,
     selected: Option<usize>,
     view: WeakEntity<HistoryView>,
+    working_tree: usize,
 ) -> AnyElement {
-    let graph_width = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count() as f32);
+    let graph_width = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count().max(1) as f32);
     let id_width = if narrow { px(0.) } else { px(ID_WIDTH) };
     let refs_width = if narrow { px(108.) } else { px(157.) };
     let columns = HistoryColumns {
@@ -512,53 +591,69 @@ fn render_history(
                         .min_h_0()
                         .overflow_hidden()
                         .child(
-                            uniform_list("commit-history", history.len(), move |range, _, _| {
-                                // GPUI requests its measured row or the visible range and clips the paint bounds.
-                                let start = range.start;
-                                history
-                                    .rows_in(range)
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(offset, row)| {
-                                        let commit = &row.commit;
-                                        let fixture_id;
-                                        let oid = if let Some(oid) = &commit.oid {
-                                            oid
-                                        } else {
-                                            fixture_id = format!("{:06x}", commit.id);
-                                            &fixture_id
-                                        };
-                                        render_row(
-                                            row,
-                                            history.segments(row).to_vec(),
-                                            columns,
-                                            start + offset,
-                                            selected == Some(start + offset),
-                                            reference_labels.get(oid).is_some(),
-                                            ref_cell(
-                                                columns.refs_width,
-                                                reference_labels.get(oid),
-                                                oid,
-                                                start + offset,
-                                                view.clone(),
-                                            ),
-                                        )
-                                        .id(("commit-row", start + offset))
-                                        .role(Role::Button)
-                                        .aria_selected(selected == Some(start + offset))
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(rgb(0x213044)))
-                                        .on_click({
-                                            let view = view.clone();
-                                            move |_, _, cx| {
-                                                let _ = view.update(cx, |history, cx| {
-                                                    history.select(start + offset, true, cx)
-                                                });
+                            uniform_list(
+                                "commit-history",
+                                history.len() + usize::from(working_tree > 0),
+                                move |range, _, _| {
+                                    let shift = usize::from(working_tree > 0);
+                                    range
+                                        .map(|display_index| {
+                                            if display_index < shift {
+                                                let head_lane = history
+                                                    .rows_in(0..1)
+                                                    .first()
+                                                    .map(|row| row.lane);
+                                                return render_working_tree(
+                                                    columns,
+                                                    head_lane,
+                                                    working_tree,
+                                                    view.clone(),
+                                                );
                                             }
+                                            let index = display_index - shift;
+                                            let row = &history.rows_in(index..index + 1)[0];
+                                            let commit = &row.commit;
+                                            let fixture_id;
+                                            let oid = if let Some(oid) = &commit.oid {
+                                                oid
+                                            } else {
+                                                fixture_id = format!("{:06x}", commit.id);
+                                                &fixture_id
+                                            };
+                                            render_row(
+                                                row,
+                                                history.segments(row).to_vec(),
+                                                columns,
+                                                index,
+                                                selected == Some(index),
+                                                reference_labels.get(oid).is_some(),
+                                                ref_cell(
+                                                    columns.refs_width,
+                                                    reference_labels.get(oid),
+                                                    oid,
+                                                    index,
+                                                    view.clone(),
+                                                ),
+                                            )
+                                            .id(("commit-row", index))
+                                            .role(Role::Button)
+                                            .aria_selected(selected == Some(index))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(0x213044)))
+                                            .on_click(
+                                                {
+                                                    let view = view.clone();
+                                                    move |_, _, cx| {
+                                                        let _ = view.update(cx, |history, cx| {
+                                                            history.select(index, true, cx)
+                                                        });
+                                                    }
+                                                },
+                                            )
                                         })
-                                    })
-                                    .collect()
-                            })
+                                        .collect()
+                                },
+                            )
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -568,6 +663,97 @@ fn render_history(
                 ),
         )
         .into_any_element()
+}
+
+fn render_working_tree(
+    columns: HistoryColumns,
+    head_lane: Option<usize>,
+    paths: usize,
+    view: WeakEntity<HistoryView>,
+) -> gpui::Stateful<Div> {
+    let lane = head_lane.unwrap_or_default();
+    let action = move |cx: &mut gpui::App| {
+        let _ = view.update(cx, |_, cx| cx.emit(WorkingTreeSelected));
+    };
+    let click = action.clone();
+    div()
+        .id("working-tree-row")
+        .role(Role::Button)
+        .aria_label(format!("Working Tree, {paths} changed paths"))
+        .tab_stop(true)
+        .cursor_pointer()
+        .hover(|row| row.bg(rgb(0x2a4056)))
+        .focus_visible(|row| row.bg(rgb(0x2a4056)))
+        .h(px(ROW_HEIGHT))
+        .w_full()
+        .flex()
+        .items_center()
+        .bg(rgb(0x1b2b3a))
+        .child(
+            div()
+                .w(columns.refs_width)
+                .flex_shrink_0()
+                .pl_2()
+                .child(history_badge("WIP")),
+        )
+        .child(
+            div()
+                .relative()
+                .w(columns.graph_width)
+                .h_full()
+                .flex_shrink_0()
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            if head_lane.is_some() {
+                                paint_segment(
+                                    window,
+                                    bounds,
+                                    Segment::Parent {
+                                        from: lane,
+                                        to: lane,
+                                    },
+                                );
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(lane_center(lane) - 7.))
+                        .top(px(ROW_HEIGHT / 2. - 7.))
+                        .size(px(14.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(lane_color(lane))
+                        .bg(rgb(0x1b2b3a)),
+                ),
+        )
+        .child(div().flex_shrink_0().w(columns.id_width))
+        .child(div().min_w_0().truncate().text_sm().child("Working Tree"))
+        .when(columns.id_width > px(0.), |row| {
+            row.child(
+                div()
+                    .pl_2()
+                    .text_xs()
+                    .text_color(rgb(SECONDARY))
+                    .child(format!(
+                        "{paths} changed {}",
+                        if paths == 1 { "path" } else { "paths" }
+                    )),
+            )
+        })
+        .on_click(move |_, _, cx| click(cx))
+        .on_key_down(move |event, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                action(cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        })
 }
 
 fn render_row(

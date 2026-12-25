@@ -7,7 +7,7 @@ use std::{
 use crate::{
     domain::References,
     git::{
-        HistoryPage, MetadataError, OpenError, Repository, open_repository, read_history,
+        HistoryPage, MetadataError, OpenError, Repository, open_repository, read_history_at,
         read_references,
     },
     graph::{Author, Commit, History, LayoutError},
@@ -25,9 +25,11 @@ pub(crate) struct RepositoryContents {
 
 pub(crate) fn load_repository(
     folder: &Path,
+    limit: usize,
 ) -> Result<(Repository, RepositoryContents), OpenError> {
     let repository = open_repository(folder)?;
-    let history = read_history(&repository).and_then(layout_page);
+    let history = read_history_at(&repository.root, repository.revision.as_deref(), limit)
+        .and_then(layout_page);
     let references = read_references(&repository);
     Ok((
         repository,

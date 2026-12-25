@@ -65,20 +65,17 @@ impl WorkspaceView {
         #[cfg(target_arch = "wasm32")]
         let (repository, history, branches) = {
             let fixture = FixtureRepository::default();
-            let references = fixture.references();
-            let history = cx.new(|cx| {
-                let mut history = HistoryView::fixture(window, cx, fixture.commit_count());
-                history.show_reference_labels(Some(&references), None, cx);
-                history
-            });
-            let branches = cx.new(|cx| BranchesView::new(Some(references), cx));
-            let repository = cx.new(|_| {
-                RepositoryBar::new(
+            let history = cx.new(|cx| HistoryView::fixture(window, cx));
+            let branches = cx.new(|cx| BranchesView::new(None, cx));
+            let repository = cx.new(|cx| {
+                let mut bar = RepositoryBar::new(
                     fixture,
                     history.clone(),
                     inspection.clone(),
                     branches.clone(),
-                )
+                );
+                bar.sync_graph(false, cx);
+                bar
             });
             (repository, history, branches)
         };
@@ -91,6 +88,10 @@ impl WorkspaceView {
             });
             (repository, history, branches)
         };
+        cx.subscribe(&history, |view, _, _: &history::WorkingTreeSelected, cx| {
+            view.open_changes(cx);
+        })
+        .detach();
         cx.subscribe(&history, |view, _, event: &history::CommitSelected, cx| {
             view.inspection.update(cx, |inspection, cx| {
                 inspection.select_commit(&event.0, event.1, cx)
@@ -170,22 +171,41 @@ impl WorkspaceView {
             self.changes = Some(cx.new(|cx| changes::Changes::new(root, cx)));
         }
         #[cfg(target_arch = "wasm32")]
-        if self.changes.is_none() {
-            self.changes = Some(cx.new(changes::Changes::new));
+        {
+            self.changes = Some(self.repository.update(cx, |bar, cx| bar.changes(cx)));
         }
         self.changes_open = true;
         cx.notify();
     }
 
-    fn close_changes(&mut self, cx: &mut Context<Self>) {
+    fn close_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.changes.as_ref().is_some_and(|view| view.read(cx).busy) {
             return;
         }
+        let panel = self.changes.take();
         #[cfg(not(target_arch = "wasm32"))]
-        if self.changes.take().is_some_and(|v| v.read(cx).changed) {
-            self.repository.update(cx, |bar, cx| bar.refresh(cx));
+        if let Some(panel) = panel {
+            let panel = panel.read(cx);
+            let status = panel.snapshot();
+            let refresh = panel.changed
+                || status.is_some_and(|status| self.repository.read(cx).checkout_changed(status));
+            if let Some(status) = status {
+                let count = crate::domain::operations::changed_paths(&status.files);
+                self.history
+                    .update(cx, |history, cx| history.set_working_tree(count, cx));
+            }
+            if refresh {
+                self.repository.update(cx, |bar, cx| bar.refresh(cx));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            drop(panel);
+            self.repository
+                .update(cx, |bar, cx| bar.sync_graph(true, cx));
         }
         self.changes_open = false;
+        self.history.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
@@ -285,12 +305,11 @@ impl Render for WorkspaceView {
                 .flex_col()
                 .bg(rgb(0x11161d))
                 .text_color(rgb(0xeaf0f8))
-                .child(
-                    div().p_1().child(
-                        control("close-working-tree", "Back to history")
-                            .on_click(cx.listener(|view, _, _, cx| view.close_changes(cx))),
+                .child(div().p_1().child(
+                    control("close-working-tree", "Back to history").on_click(
+                        cx.listener(|view, _, window, cx| view.close_changes(window, cx)),
                     ),
-                )
+                ))
                 .child(div().min_h_0().flex_1().child(changes))
                 .into_any_element();
         }

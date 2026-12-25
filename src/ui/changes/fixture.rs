@@ -1,15 +1,24 @@
 use crate::domain::operations::{Action, Area, FileChange, InProgress, Request, Status};
 use crate::editor::{Change, DiffLine};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::{
+    domain::{Reference, ReferenceKind, References},
+    graph::{Author, Commit, History, synthetic_commits},
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
-// A session-local practice checkout. Synthetic refs never enter the read-only history fixtures.
-pub(super) struct Practice {
+// The practice checkout owns both the working tree and the history it changes.
+pub(in crate::ui) struct Practice {
     pub state: Status,
     branches: BTreeMap<String, String>,
-    tags: BTreeSet<String>,
+    tags: BTreeMap<String, String>,
+    commits: Vec<Commit>,
+    merge_parent: Option<usize>,
     stash: Vec<FileChange>,
     next: u64,
-    remote_tip: String,
+    remote_branches: BTreeMap<String, String>,
 }
 
 impl Default for Practice {
@@ -35,14 +44,27 @@ impl Default for Practice {
                 ..Default::default()
             },
             branches: [
-                ("main".into(), head.clone()),
-                ("feature/history".into(), format!("{:040x}", 127)),
+                ("docs/windows", 124),
+                ("feature/history", 127),
+                ("feature/keyboard", 121),
+                ("main", 128),
+                ("release/alpha", 104),
+                ("spike/graph-layout", 112),
+                ("test/large-repository", 100),
             ]
-            .into(),
-            tags: BTreeSet::new(),
+            .into_iter()
+            .map(|(name, id)| (name.into(), format!("{id:040x}")))
+            .collect(),
+            tags: BTreeMap::new(),
+            commits: synthetic_commits(128),
+            merge_parent: None,
             stash: Vec::new(),
             next: 129,
-            remote_tip: head,
+            remote_branches: [
+                ("main".into(), head),
+                ("feature/history".into(), format!("{:040x}", 126)),
+            ]
+            .into(),
         }
     }
 }
@@ -55,7 +77,8 @@ impl Practice {
             Action::Switch | Action::Merge => self
                 .branches
                 .keys()
-                .find(|key| Some(*key) != self.state.branch.as_ref())
+                .filter(|key| Some(*key) != self.state.branch.as_ref())
+                .min_by_key(|key| key.as_str() != "feature/history")
                 .cloned()
                 .unwrap_or_default(),
             Action::Tag => "v0.2.1".into(),
@@ -86,13 +109,136 @@ impl Practice {
         });
         lines
     }
-    fn record(&mut self) {
+    pub fn empty() -> Self {
+        Self {
+            state: Status {
+                branch: Some("main".into()),
+                ..Status::default()
+            },
+            branches: BTreeMap::new(),
+            tags: BTreeMap::new(),
+            commits: Vec::new(),
+            stash: Vec::new(),
+            next: 1,
+            remote_branches: BTreeMap::new(),
+            merge_parent: None,
+        }
+    }
+
+    pub fn graph(&self) -> Arc<History> {
+        let mut reachable: HashSet<_> = self
+            .state
+            .head
+            .as_deref()
+            .and_then(commit_number)
+            .into_iter()
+            .collect();
+        let commits = self
+            .commits
+            .iter()
+            .filter_map(|commit| {
+                if !reachable.remove(&commit.id) {
+                    return None;
+                }
+                reachable.extend(commit.parents.iter().copied());
+                Some(commit.clone())
+            })
+            .collect();
+        Arc::new(History::layout(commits).expect("practice commits use ordered parent IDs"))
+    }
+
+    pub fn references(&self, mut refs: References) -> References {
+        refs.entries.retain(|reference| {
+            reference.kind != ReferenceKind::Branch && reference.kind != ReferenceKind::Remote
+        });
+        for (kind, name, target) in self
+            .branches
+            .iter()
+            .map(|(name, target)| (ReferenceKind::Branch, name, target))
+            .chain(
+                self.tags
+                    .iter()
+                    .map(|(name, target)| (ReferenceKind::Tag, name, target)),
+            )
+        {
+            refs.entries
+                .retain(|reference| reference.kind != kind || reference.name != *name);
+            refs.entries.push(Reference {
+                kind,
+                name: name.clone(),
+                tip: short_id(target),
+                is_current: kind == ReferenceKind::Branch
+                    && Some(name) == self.state.branch.as_ref(),
+            });
+        }
+        refs.entries.extend(
+            self.remote_branches
+                .iter()
+                .map(|(branch, target)| Reference {
+                    kind: ReferenceKind::Remote,
+                    name: format!("origin/{branch}"),
+                    tip: short_id(target),
+                    is_current: false,
+                }),
+        );
+        for worktree in refs
+            .entries
+            .iter_mut()
+            .filter(|reference| reference.kind == ReferenceKind::Worktree && reference.is_current)
+        {
+            worktree.tip = self.state.head.as_deref().and_then(short_id);
+        }
+        refs
+    }
+
+    fn record(
+        &mut self,
+        subject: &str,
+        amend: bool,
+        second_parent: Option<usize>,
+    ) -> Result<(), &'static str> {
+        if self.commits.len() >= 512 {
+            return Err("Reload the preview to reset its practice history.");
+        }
+        let current = self.state.head.as_deref().and_then(commit_number);
+        let mut parents = if amend {
+            self.commits
+                .iter()
+                .find(|commit| Some(commit.id) == current)
+                .map(|commit| commit.parents.clone())
+                .unwrap_or_default()
+        } else {
+            current.into_iter().collect()
+        };
+        if let Some(parent) = second_parent
+            && !parents.contains(&parent)
+        {
+            parents.push(parent);
+        }
+        let commit = Commit {
+            id: self.next as usize,
+            parents,
+            subject: subject
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+                .into(),
+            author: Author {
+                name: "Preview User".into(),
+                initials: "PU".into(),
+            },
+            oid: None,
+        };
+        self.commits.insert(0, commit);
         let id = format!("{:040x}", self.next);
         self.next += 1;
         if let Some(branch) = &self.state.branch {
             self.branches.insert(branch.clone(), id.clone());
         }
         self.state.head = Some(id);
+        Ok(())
     }
     pub fn apply(&mut self, req: &Request) -> Result<(), &'static str> {
         use Action::*;
@@ -126,8 +272,8 @@ impl Practice {
                 };
             }
             Commit | Amend => {
+                self.record(arg.trim(), action == Amend, None)?;
                 self.state.files.retain(|row| row.area != Area::Staged);
-                self.record();
             }
             CreateBranch => {
                 if self.branches.contains_key(arg) {
@@ -147,9 +293,11 @@ impl Practice {
                 self.state.branch = Some(arg.clone());
             }
             Tag => {
-                if !self.tags.insert(arg.clone()) {
+                if self.tags.contains_key(arg) {
                     return Err("That tag already exists.");
                 }
+                self.tags
+                    .insert(arg.clone(), self.state.head.clone().unwrap_or_default());
             }
             Stash => {
                 self.stash = std::mem::take(&mut self.state.files);
@@ -157,10 +305,23 @@ impl Practice {
             }
             ApplyStash => self.state.files = self.stash.clone(),
             Fetch => {}
-            Push => self.remote_tip = self.state.head.clone().unwrap_or_default(),
+            Push => {
+                let branch = self
+                    .state
+                    .remote_branch(arg)
+                    .ok_or("Choose the fixture remote and branch.")?;
+                self.remote_branches
+                    .insert(branch.into(), self.state.head.clone().unwrap_or_default());
+            }
             Pull => {
-                if self.state.head.as_ref() != Some(&self.remote_tip) {
-                    return Err("The fixture has local commits. Push them to update origin.");
+                let branch = self
+                    .state
+                    .remote_branch(arg)
+                    .ok_or("Choose the fixture remote and branch.")?;
+                if self.remote_branches.get(branch) != self.state.head.as_ref() {
+                    return Err(
+                        "The fixture branch differs from origin. Review its history before pushing.",
+                    );
                 }
             }
             Merge => {
@@ -168,6 +329,10 @@ impl Practice {
                     return Err("Choose an existing fixture branch.");
                 }
                 if self.state.branch.as_ref() != Some(arg) {
+                    self.merge_parent = self
+                        .branches
+                        .get(arg)
+                        .and_then(|target| commit_number(target));
                     self.state.operation = Some(InProgress::Merge);
                     self.state.files = vec![FileChange {
                         path: b"src/layout.rs".to_vec(),
@@ -196,14 +361,28 @@ impl Practice {
                 if arg != &format!("{:040x}", 127) {
                     return Err("Use the suggested fixture commit ID.");
                 }
-                self.record();
+                self.record(
+                    if action == CherryPick {
+                        "Cherry-pick fixture change"
+                    } else {
+                        "Revert fixture change"
+                    },
+                    false,
+                    None,
+                )?;
             }
             Abort | Continue => {
+                if action == Continue {
+                    let subject = match self.state.operation {
+                        Some(InProgress::Merge) => "Merge fixture branch",
+                        Some(InProgress::CherryPick) => "Cherry-pick fixture change",
+                        _ => "Revert fixture change",
+                    };
+                    self.record(subject, false, self.merge_parent)?;
+                }
+                self.merge_parent = None;
                 self.state.files.clear();
                 self.state.operation = None;
-                if action == Continue {
-                    self.record();
-                }
             }
         }
         Ok(())
@@ -216,4 +395,12 @@ impl Practice {
             }
         }
     }
+}
+
+fn commit_number(id: &str) -> Option<usize> {
+    usize::from_str_radix(id, 16).ok()
+}
+
+fn short_id(id: &str) -> Option<String> {
+    Some(format!("{:06x}", commit_number(id)?))
 }

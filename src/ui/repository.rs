@@ -92,12 +92,22 @@ impl RepositoryBar {
             .map(|repo| repo.root.clone())
     }
 
+    pub(super) fn checkout_changed(&self, status: &crate::domain::operations::Status) -> bool {
+        self.session.active.as_ref().is_some_and(|repo| {
+            let branch = match &repo.head {
+                Head::Branch(name) | Head::Unborn(name) => Some(name),
+                Head::Detached(_) => None,
+            };
+            repo.revision != status.head || branch != status.branch.as_ref()
+        })
+    }
+
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         if let Some(root) = self
             .active_root()
             .and_then(|root| self.session.request_open(root))
         {
-            self.read_folder(root, cx);
+            self.read_folder(root, true, cx);
             cx.notify();
         }
     }
@@ -125,7 +135,7 @@ impl RepositoryBar {
                         if let Some(path) = paths.into_iter().next()
                             && let Some(folder) = bar.session.request_open(path)
                         {
-                            bar.read_folder(folder, cx);
+                            bar.read_folder(folder, false, cx);
                         }
                     }
                     Ok(Ok(None)) => {}
@@ -137,19 +147,26 @@ impl RepositoryBar {
         .detach();
     }
 
-    fn read_folder(&self, folder: PathBuf, cx: &mut Context<Self>) {
-        let read = cx
-            .background_executor()
-            .spawn(async move { load_repository(&folder) });
+    fn read_folder(&self, folder: PathBuf, refresh: bool, cx: &mut Context<Self>) {
+        let limit = if refresh {
+            self.scope.as_ref().map_or(PAGE_SIZE, |scope| scope.limit)
+        } else {
+            PAGE_SIZE
+        };
+        let read = cx.background_executor().spawn(async move {
+            let (repo, contents) = load_repository(&folder, limit)?;
+            let count = crate::git::operations::working_tree_count(&repo.root).ok();
+            Ok((repo, contents, count))
+        });
         cx.spawn(async move |bar, cx| {
-            let (metadata, contents) = match read.await {
-                Ok((metadata, contents)) => (Ok(metadata), Some(contents)),
-                Err(error) => (Err(error), None),
+            let (metadata, contents, count) = match read.await {
+                Ok((metadata, contents, count)) => (Ok(metadata), Some(contents), count),
+                Err(error) => (Err(error), None, None),
             };
             let _ = bar.update(cx, |bar, cx| {
                 let previous = bar.session.active.clone();
                 if let Some(folder) = bar.session.complete_open(metadata) {
-                    bar.read_folder(folder, cx);
+                    bar.read_folder(folder, false, cx);
                 } else if let Some(RepositoryContents {
                     history,
                     references,
@@ -162,24 +179,54 @@ impl RepositoryBar {
                         .expect("completed open has a repository");
                     bar.inactive
                         .retain(|tab| tab.repository.root != active.root);
-                    if let Some(previous) = previous
+                    if let Some(previous) = previous.as_ref()
                         && previous.root != active.root
                     {
-                        bar.remember(previous, cx);
+                        bar.remember(previous.clone(), cx);
                     }
-                    bar.reset_scope();
-                    bar.scope = Some(HistoryScope::checkout(&active));
-                    bar.inspection.update(cx, |inspection, cx| {
-                        inspection.use_repository(active.root, cx)
-                    });
+                    let keep_position =
+                        refresh && previous.as_ref().is_some_and(|old| old.root == active.root);
+                    let keep_scope = keep_position
+                        && bar
+                            .scope
+                            .as_ref()
+                            .is_some_and(|scope| scope.label != "HEAD");
+                    let mut selection_lost = false;
+                    if !keep_scope {
+                        bar.reset_scope();
+                        bar.scope = Some(HistoryScope {
+                            limit,
+                            ..HistoryScope::checkout(&active)
+                        });
+                        if !keep_position {
+                            bar.inspection.update(cx, |inspection, cx| {
+                                inspection.use_repository(active.root.clone(), cx)
+                            });
+                        }
+                    }
                     bar.history.update(cx, |view, cx| {
-                        view.show_local(history, "HEAD".into(), false, cx);
+                        let selected = view.has_selection();
+                        if !keep_scope {
+                            if !keep_position {
+                                view.set_working_tree(0, cx);
+                            }
+                            view.show_local(history, "HEAD".into(), keep_position, cx);
+                            selection_lost = keep_position && selected && !view.has_selection();
+                        }
+                        if let Some(count) = count {
+                            view.set_working_tree(count, cx);
+                        }
                         let detached_head = matches!(&active.head, Head::Detached(_))
                             .then_some(active.revision.as_deref())
                             .flatten();
                         view.show_reference_labels(references.as_ref().ok(), detached_head, cx);
                     });
+                    if selection_lost {
+                        bar.inspection
+                            .update(cx, |inspection, cx| inspection.reset(cx));
+                    }
                     bar.branches.update(cx, |view, cx| match references {
+                        Ok(branches) if keep_position => view.update_references(branches, cx),
                         Ok(branches) => view.show(branches, cx),
                         Err(error) => view.show_error(error, cx),
                     });
@@ -221,7 +268,25 @@ impl RepositoryBar {
             .update(cx, |view, cx| view.restore(tab.history, cx));
         self.branches
             .update(cx, |view, cx| view.restore(tab.references, cx));
+        let root = tab.repository.root.clone();
         self.session.active = Some(tab.repository);
+        let read = cx.background_executor().spawn({
+            let root = root.clone();
+            async move { crate::git::operations::working_tree_count(&root) }
+        });
+        let generation = self.scope_request;
+        cx.spawn(async move |bar, cx| {
+            if let Ok(count) = read.await {
+                let _ = bar.update(cx, |bar, cx| {
+                    if bar.scope_request == generation && bar.active_root().as_ref() == Some(&root)
+                    {
+                        bar.history
+                            .update(cx, |history, cx| history.set_working_tree(count, cx));
+                    }
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 

@@ -54,6 +54,12 @@ impl BranchesView {
         }
     }
 
+    pub(super) fn update_references(&mut self, references: References, cx: &mut Context<Self>) {
+        self.references = Some(references.into());
+        self.error = None;
+        cx.notify();
+    }
+
     pub(super) fn show(&mut self, references: References, cx: &mut Context<Self>) {
         self.references = Some(Rc::new(references));
         self.error = None;

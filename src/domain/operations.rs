@@ -33,6 +33,14 @@ pub(crate) struct Status {
     pub index_changes: Vec<u8>,
 }
 
+pub(crate) fn changed_paths(files: &[FileChange]) -> usize {
+    files
+        .iter()
+        .map(|file| &file.path)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
 impl Status {
     pub fn remote_branch(&self, remote: &str) -> Option<&str> {
         self.upstream

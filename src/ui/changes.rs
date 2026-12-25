@@ -1,5 +1,5 @@
 #[cfg(target_arch = "wasm32")]
-mod fixture;
+pub(super) mod fixture;
 mod text_field;
 
 use super::{BORDER_COLOR, PANE_COLOR, control, diff::DiffView};
@@ -32,13 +32,14 @@ pub(super) struct Changes {
 impl Changes {
     pub fn new(
         #[cfg(not(target_arch = "wasm32"))] root: std::path::PathBuf,
+        #[cfg(target_arch = "wasm32")] practice: fixture::Practice,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut panel = Self {
             #[cfg(not(target_arch = "wasm32"))]
             root,
             #[cfg(target_arch = "wasm32")]
-            practice: Default::default(),
+            practice,
             state: None,
             busy: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -54,6 +55,16 @@ impl Changes {
         };
         panel.run(None, cx);
         panel
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn snapshot(&self) -> Option<&Status> {
+        self.state.as_deref()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn practice(&self) -> &fixture::Practice {
+        &self.practice
     }
 
     fn overview(&mut self) {
