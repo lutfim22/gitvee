@@ -33,13 +33,14 @@ impl Preparation {
         for _ in 0..32 {
             let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = root.join(format!("gitvee-rebase-{}-{sequence}", std::process::id()));
-            let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let created = {
                 use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&path) {
+                fs::DirBuilder::new().mode(0o700).create(&path)
+            };
+            #[cfg(not(unix))]
+            let created = fs::create_dir(&path);
+            match created {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(_) => break,
