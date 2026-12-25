@@ -279,6 +279,7 @@ impl Changes {
     }
 
     fn open_conflict(&mut self, file: FileChange, cx: &mut Context<Self>) {
+        self.note.clear();
         #[cfg(target_arch = "wasm32")]
         {
             let mut doc = self.practice.conflict();

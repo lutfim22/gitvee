@@ -250,7 +250,7 @@ impl Resolver {
         div()
             .flex()
             .flex_col()
-            .h(px(150.))
+            .h(px(56. + rows.clamp(2, 6) as f32 * 22.))
             .flex_shrink_0()
             .bg(rgb(0x17222d))
             .child(
@@ -383,8 +383,14 @@ impl Render for Resolver {
             .flex_col()
             .gap_2()
             .p_2()
-            .child(div().text_lg().child("Resolve conflict"))
-            .child(div().text_sm().truncate().child(self.path.clone()))
+            .child(div().flex_shrink_0().text_lg().child("Resolve conflict"))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .truncate()
+                    .child(self.path.clone()),
+            )
             .children(
                 self.document
                     .unsupported
@@ -489,7 +495,7 @@ impl Render for Resolver {
                     view.child(div().text_xs().text_color(rgb(0x9fbcd5)).child(excerpt))
                 });
         }
-        body.child(div().text_sm().child("Merge result"))
+        body.child(div().flex_shrink_0().text_sm().child("Merge result"))
             .child(
                 div()
                     .id("editable-resolution")
