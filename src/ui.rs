@@ -21,7 +21,7 @@ use diff::DiffView;
 use fixture_repository::{FixtureBar as RepositoryBar, FixtureRepository};
 use history::HistoryView;
 use inspection::{Destination, Inspection, PlanRebase};
-use rebase::RebasePlanner;
+use rebase::{RebasePlanner, StartRebase};
 #[cfg(not(target_arch = "wasm32"))]
 use repository::RepositoryBar;
 
@@ -145,6 +145,30 @@ impl WorkspaceView {
                 let plan = changes.read(cx).practice().rebase_plan(&request.0);
                 cx.new(|cx| RebasePlanner::fixture(plan, cx))
             };
+            cx.subscribe(&planner, |view, source, request: &StartRebase, cx| {
+                if view.rebase.as_ref() != Some(&source) {
+                    return;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let Some(root) = view.repository.read(cx).active_root() else {
+                        return;
+                    };
+                    let plan = request.0.clone();
+                    view.changes =
+                        Some(cx.new(|cx| changes::Changes::new_for_rebase(root, plan, cx)));
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let panel = view.repository.update(cx, |bar, cx| bar.changes(cx));
+                    panel.update(cx, |panel, cx| panel.start_rebase(request.0.clone(), cx));
+                    view.changes = Some(panel);
+                }
+                view.rebase = None;
+                view.changes_open = true;
+                cx.notify();
+            })
+            .detach();
             view.rebase = Some(planner);
             cx.notify();
         })

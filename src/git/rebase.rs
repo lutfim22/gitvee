@@ -1,3 +1,7 @@
+mod execution;
+pub(crate) use execution::{dispatch, start};
+pub(super) use execution::{progress, recover};
+
 use std::path::Path;
 
 use crate::domain::rebase::{Candidate, MAX_STEPS, Plan, checkout};
