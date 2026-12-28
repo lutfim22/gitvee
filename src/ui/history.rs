@@ -8,9 +8,9 @@ use gpui::{
 use crate::{
     domain::{
         Reference, ReferenceKind, References,
-        graph_refs::{self, CommitRefs},
+        graph_refs::{self, CommitRefs, STASH_COLOR},
     },
-    graph::{Commit, History, Row, Segment},
+    graph::{Commit, History, Row, Segment, Trace},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,7 +26,11 @@ const PANEL: u32 = 0x18202a;
 const DIVIDER: u32 = 0x293443;
 const TEXT: u32 = 0xeaf0f8;
 const SECONDARY: u32 = 0x9baec3;
-const LANE_COLORS: [u32; 5] = [0x79b8ff, 0xe6a977, 0x85d5ab, 0xc6a6f8, 0xf79db7];
+pub(super) const CHECKOUT_SCOPE: &str = "All branches";
+const LANE_COLORS: [u32; STASH_COLOR as usize + 1] = [
+    0xf17979, 0x79b8ff, 0xe8ad72, 0x7fd69d, 0xc6a6f8, 0xf79db7, 0x65d6d2, 0xe8d76e, 0x9cbbc8,
+    0xb6cf80, 0xa8bad5,
+];
 const ROW_HEIGHT: f32 = 40.0;
 const LANE_WIDTH: f32 = 38.0;
 const GRAPH_PADDING: f32 = 14.0;
@@ -98,7 +102,7 @@ impl HistoryView {
             reference_labels: Arc::default(),
             history: None,
             local: false,
-            scope: "HEAD".into(),
+            scope: CHECKOUT_SCOPE.into(),
             #[cfg(not(target_arch = "wasm32"))]
             paging: false,
             truncated: false,
@@ -178,7 +182,7 @@ impl HistoryView {
             reference_labels: Arc::default(),
             history: None,
             local: false,
-            scope: "HEAD".into(),
+            scope: CHECKOUT_SCOPE.into(),
             #[cfg(not(target_arch = "wasm32"))]
             paging: false,
             truncated: false,
@@ -222,27 +226,29 @@ impl HistoryView {
     }
 
     fn leading_rows(&self) -> usize {
-        usize::from(self.working_tree > 0 && self.scope == "HEAD")
+        usize::from(
+            self.history
+                .as_ref()
+                .and_then(|graph| graph.as_ref().ok())
+                .is_some_and(|graph| self.wip_position(graph).is_some()),
+        )
     }
 
-    pub(super) fn is_stash(&self, commit: &Commit) -> bool {
-        stash_row(&self.reference_labels, commit)
+    fn wip_position(&self, history: &History) -> Option<usize> {
+        if self.working_tree == 0 || self.scope != CHECKOUT_SCOPE {
+            return None;
+        }
+        history
+            .checkout_row()
+            .or_else(|| (history.len() == 0).then_some(0))
     }
 
     fn wip_index(&self) -> usize {
-        if self.leading_rows() == 0 {
-            return 0;
-        }
         self.history
             .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .map_or(0, |history| {
-                history
-                    .rows_in(0..history.len())
-                    .iter()
-                    .take_while(|row| self.is_stash(&row.commit))
-                    .count()
-            })
+            .and_then(|graph| graph.as_ref().ok())
+            .and_then(|graph| self.wip_position(graph))
+            .unwrap_or(0)
     }
 
     fn display_index(&self, index: usize) -> usize {
@@ -271,10 +277,17 @@ impl HistoryView {
             self.selected = self.selected.and_then(position);
             let offset = self.scroll.list.0.borrow().base_handle.offset().y;
             let display = (-f32::from(offset) / ROW_HEIGHT).max(0.) as usize;
-            let index =
-                display - usize::from(self.leading_rows() > 0 && display > self.wip_index());
-            if let Some(replacement) = position(index) {
-                self.shift_scroll(replacement as f32 - index as f32);
+            let old_wip = self.wip_position(old);
+            let new_wip = self.wip_position(new);
+            let index = display - usize::from(old_wip.is_some_and(|wip| display > wip));
+            let replacement = if old_wip == Some(display) && new_wip.is_some() {
+                new_wip
+            } else {
+                position(index)
+                    .map(|index| index + usize::from(new_wip.is_some_and(|wip| index >= wip)))
+            };
+            if let Some(replacement) = replacement {
+                self.shift_scroll(replacement as f32 - display as f32);
             }
         } else {
             self.selected = None;
@@ -380,33 +393,18 @@ impl gpui::Focusable for HistoryView {
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = window.viewport_size().width < px(1430.0);
-        let commit_count = |history: &History| {
-            if self
-                .reference_labels
-                .values()
-                .any(|labels| labels.stash.is_some())
-            {
-                history
-                    .rows_in(0..history.len())
-                    .iter()
-                    .filter(|row| !self.is_stash(&row.commit))
-                    .count()
-            } else {
-                history.len()
-            }
-        };
         let subtitle = match &self.history {
             Some(Ok(history)) if self.local => {
                 let prefix = if self.truncated { "First " } else { "" };
                 format!(
                     "{} · {prefix}{} commits",
                     self.scope,
-                    group_digits(commit_count(history))
+                    group_digits(history.commit_count())
                 )
             }
             Some(Ok(history)) => format!(
                 "Synthetic history  ·  {} commits",
-                group_digits(commit_count(history))
+                group_digits(history.commit_count())
             ),
             Some(Err(_)) => "History unavailable".into(),
             None => "Building synthetic history…".into(),
@@ -567,16 +565,6 @@ struct HistoryColumns {
     compact: bool,
 }
 
-fn stash_row(labels: &ReferenceLabels, commit: &Commit) -> bool {
-    if let Some(oid) = &commit.oid {
-        labels.get(oid).is_some_and(|entry| entry.stash.is_some())
-    } else {
-        labels
-            .get(&format!("{:06x}", commit.id))
-            .is_some_and(|entry| entry.stash.is_some())
-    }
-}
-
 fn incoming_lane(segment: &Segment) -> Option<usize> {
     match *segment {
         Segment::Through { lane } | Segment::Incoming { lane } => Some(lane),
@@ -673,13 +661,17 @@ fn render_history(
                                                     .first();
                                                 return render_working_tree(
                                                     columns,
-                                                    head_lane.map(|head| head.lane),
+                                                    head_lane.map(|head| (head.lane, head.accent)),
                                                     head_lane
                                                         .map(|head| {
                                                             history
-                                                                .segments(head)
-                                                                .iter()
-                                                                .filter_map(incoming_lane)
+                                                                .styled_segments(head)
+                                                                .filter_map(|(segment, trace)| {
+                                                                    Some((
+                                                                        incoming_lane(&segment)?,
+                                                                        trace,
+                                                                    ))
+                                                                })
                                                                 .collect()
                                                         })
                                                         .unwrap_or_default(),
@@ -702,18 +694,18 @@ fn render_history(
                                             };
                                             render_row(
                                                 row,
-                                                history.segments(row).to_vec(),
+                                                history.styled_segments(row).collect(),
                                                 columns,
                                                 index,
                                                 selected == Some(index),
                                                 reference_labels.get(oid),
-                                                if let Some(stash) = reference_labels
-                                                    .get(oid)
-                                                    .and_then(|refs| refs.stash.as_ref())
-                                                {
-                                                    let index = stash
-                                                        .name
-                                                        .split_once("@{")
+                                                if commit.is_stash {
+                                                    let index = reference_labels
+                                                        .get(oid)
+                                                        .and_then(|refs| refs.stash.as_ref())
+                                                        .and_then(|stash| {
+                                                            stash.name.split_once("@{")
+                                                        })
                                                         .and_then(|(_, tail)| tail.split_once('}'))
                                                         .map(|(number, _)| number);
                                                     div()
@@ -766,12 +758,12 @@ fn render_history(
 
 fn render_working_tree(
     columns: HistoryColumns,
-    head_lane: Option<usize>,
-    incoming: Vec<usize>,
+    head_lane: Option<(usize, u8)>,
+    incoming: Vec<(usize, Trace)>,
     paths: usize,
     view: WeakEntity<HistoryView>,
 ) -> gpui::Stateful<Div> {
-    let lane = head_lane.unwrap_or_default();
+    let (lane, accent) = head_lane.unwrap_or((0, 1));
     let action = move |cx: &mut gpui::App| {
         let _ = view.update(cx, |_, cx| cx.emit(WorkingTreeSelected));
     };
@@ -806,16 +798,22 @@ fn render_working_tree(
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
-                            for lane in incoming.iter().copied() {
-                                paint_segment(window, bounds, Segment::Through { lane });
+                            for (lane, trace) in incoming.iter().copied() {
+                                paint_segment(window, bounds, Segment::Through { lane }, trace);
                             }
-                            if head_lane.is_some() && !incoming.contains(&lane) {
+                            if head_lane.is_some()
+                                && !incoming.iter().any(|(incoming, _)| *incoming == lane)
+                            {
                                 paint_segment(
                                     window,
                                     bounds,
                                     Segment::Parent {
                                         from: lane,
                                         to: lane,
+                                    },
+                                    Trace {
+                                        accent,
+                                        dashed: false,
                                     },
                                 );
                             }
@@ -831,7 +829,7 @@ fn render_working_tree(
                         .size(px(14.))
                         .rounded_full()
                         .border_2()
-                        .border_color(lane_color(lane))
+                        .border_color(lane_color(accent))
                         .bg(rgb(0x1b2b3a)),
                 ),
         )
@@ -861,7 +859,7 @@ fn render_working_tree(
 
 fn render_row(
     row: &Row,
-    segments: Vec<Segment>,
+    segments: Vec<(Segment, Trace)>,
     columns: HistoryColumns,
     index: usize,
     selected: bool,
@@ -875,12 +873,12 @@ fn render_row(
         ..
     } = columns;
     let commit = &row.commit;
-    let stash = refs_at_commit.is_some_and(|refs| refs.stash.is_some());
+    let stash = commit.is_stash;
     let has_refs = refs_at_commit.is_some_and(|refs| !refs.refs.is_empty() || refs.detached_head);
     let is_merge = !stash && commit.parents.len() > 1;
     let at_boundary = segments
         .iter()
-        .any(|edge| matches!(edge, Segment::Boundary { .. }));
+        .any(|(edge, _)| matches!(edge, Segment::Boundary { .. }));
 
     div()
         .w_full()
@@ -905,6 +903,7 @@ fn render_row(
                 .child(
                     canvas(|_, _, _| (), {
                         let lane = row.lane;
+                        let accent = row.accent;
                         move |bounds: gpui::Bounds<gpui::Pixels>, (), window, _| {
                             if has_refs {
                                 let y = bounds.origin.y + bounds.size.height * 0.5;
@@ -912,28 +911,11 @@ fn render_row(
                                 line.move_to(point(bounds.origin.x, y));
                                 line.line_to(point(bounds.origin.x + px(lane_center(lane)), y));
                                 if let Ok(path) = line.build() {
-                                    window.paint_path(path, lane_color(lane));
+                                    window.paint_path(path, lane_color(accent));
                                 }
                             }
-                            for segment in &segments {
-                                if stash
-                                    && let Segment::Parent { from, to } = *segment
-                                    && from == to
-                                {
-                                    let x = bounds.origin.x + px(lane_center(from));
-                                    for y in [1., 7., 13.] {
-                                        let start =
-                                            bounds.origin.y + bounds.size.height / 2. + px(y);
-                                        let mut path = PathBuilder::stroke(px(2.));
-                                        path.move_to(point(x, start));
-                                        path.line_to(point(x, start + px(3.)));
-                                        if let Ok(path) = path.build() {
-                                            window.paint_path(path, lane_color(to));
-                                        }
-                                    }
-                                } else {
-                                    paint_segment(window, bounds, *segment);
-                                }
+                            for &(segment, trace) in &segments {
+                                paint_segment(window, bounds, segment, trace);
                             }
                         }
                     })
@@ -949,7 +931,7 @@ fn render_row(
                         .rounded_sm()
                         .bg(rgb(PANEL))
                         .border_2()
-                        .border_color(lane_color(row.lane))
+                        .border_color(lane_color(row.accent))
                         .flex()
                         .justify_center()
                         .child(
@@ -957,11 +939,12 @@ fn render_row(
                                 .mt(px(2.))
                                 .w(px(7.))
                                 .h(px(2.))
-                                .bg(lane_color(row.lane)),
+                                .bg(lane_color(row.accent)),
                         )
                 } else {
                     commit_node(
                         row.lane,
+                        row.accent,
                         is_merge,
                         display_text(commit.author.initials.clone()),
                     )
@@ -1140,8 +1123,8 @@ fn history_badge(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
-fn commit_node(lane: usize, is_merge: bool, initials: SharedString) -> Div {
-    let accent = lane_color(lane);
+fn commit_node(lane: usize, color: u8, is_merge: bool, initials: SharedString) -> Div {
+    let accent = lane_color(color);
     let diameter = if is_merge { 14.0 } else { 26.0 };
     div()
         .absolute()
@@ -1163,18 +1146,23 @@ fn commit_node(lane: usize, is_merge: bool, initials: SharedString) -> Div {
         .when(!is_merge, |node| node.child(initials))
 }
 
-fn paint_segment(window: &mut Window, bounds: gpui::Bounds<gpui::Pixels>, segment: Segment) {
-    let (from, to, start, end, dashed) = match segment {
-        Segment::Through { lane } => (lane, lane, 0.0, 1.0, false),
-        Segment::Incoming { lane } => (lane, lane, 0.0, 0.5, false),
-        Segment::Parent { from, to } => (from, to, 0.5, 1.0, false),
-        Segment::Join { junction, branch } => (junction, branch, 0.5, 0.0, false),
-        Segment::Boundary { from, to } => (from, to, 0.5, 0.9, true),
+fn paint_segment(
+    window: &mut Window,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    segment: Segment,
+    trace: Trace,
+) {
+    let (from, to, start, end) = match segment {
+        Segment::Through { lane } => (lane, lane, 0.0, 1.0),
+        Segment::Incoming { lane } => (lane, lane, 0.0, 0.5),
+        Segment::Parent { from, to } => (from, to, 0.5, 1.0),
+        Segment::Join { junction, branch } => (junction, branch, 0.5, 0.0),
+        Segment::Boundary { from, to } => (from, to, 0.5, 0.9),
     };
     let origin = bounds.origin + point(px(lane_center(from)), bounds.size.height * start);
     let target = bounds.origin + point(px(lane_center(to)), bounds.size.height * end);
     let mut path = PathBuilder::stroke(px(1.5));
-    if dashed {
+    if trace.dashed {
         path = path.dash_array(&[px(3.0), px(3.0)]);
     }
     path.move_to(origin);
@@ -1194,7 +1182,7 @@ fn paint_segment(window: &mut Window, bounds: gpui::Bounds<gpui::Pixels>, segmen
     }
     path.line_to(target);
     if let Ok(path) = path.build() {
-        window.paint_path(path, lane_color(to));
+        window.paint_path(path, lane_color(trace.accent));
     }
 }
 
@@ -1202,6 +1190,6 @@ fn lane_center(lane: usize) -> f32 {
     GRAPH_PADDING + LANE_WIDTH * (lane as f32 + 0.5)
 }
 
-fn lane_color(lane: usize) -> Rgba {
-    rgb(LANE_COLORS[lane % LANE_COLORS.len()])
+fn lane_color(accent: u8) -> Rgba {
+    rgb(LANE_COLORS[usize::from(accent)])
 }

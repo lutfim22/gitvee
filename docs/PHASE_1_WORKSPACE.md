@@ -93,3 +93,9 @@ Keep the graph layout, branch and diff virtualization, and native repository rea
 - **Performance.** Compare equivalent Windows release builds on the same machine and fixture. Record startup, idle memory and CPU, graph responsiveness, and diff-open latency using the [Windows benchmark protocol](WINDOWS_BENCHMARK.md). Check 100,000-row virtualization while panels open and close. Keep the synthetic and real-repository measurements separate.
 
 The design review resolves the placement of references and commit details, the split diff on desktop, and the Back behavior on Android. Phase 1 exits when GitVee can open and explore real local repositories safely, and its topology and large-history tests pass.
+
+## Graph coverage review
+
+1. Open **Graph demo** in the Vercel preview. The graph shows **Remote-only review**, **Unmerged local work**, and **Latest main change**. Check the three colored paths and the red line and node border on `main`.
+2. Check both stash markers. **WIP on topic/layout** belongs beside **Unmerged local work**. **WIP on deleted branch** belongs beside **Former branch base**, even though that branch no longer has a ref. The **Working Tree** row belongs to the checkout on `main`.
+3. On a disposable Windows repository, open a branch with divergent local and remote-tracking tips and a stash from another branch. Confirm the same topology in **All branches**. For an older tip or stash outside the loaded rows, select it in **References** and use its focused history.

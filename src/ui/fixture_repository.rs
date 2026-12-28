@@ -15,6 +15,7 @@ pub(super) enum FixtureRepository {
     Merge,
     Empty,
     Rebase,
+    Graph,
 }
 
 impl FixtureRepository {
@@ -23,6 +24,7 @@ impl FixtureRepository {
             Self::Merge => "Merge demo",
             Self::Empty => "Empty demo",
             Self::Rebase => "Rebase demo",
+            Self::Graph => "Graph demo",
         }
     }
 
@@ -55,6 +57,7 @@ pub(super) struct FixtureBar {
     practice: Option<Entity<Changes>>,
     empty: Option<Entity<Changes>>,
     rebase: Option<Entity<Changes>>,
+    graph: Option<Entity<Changes>>,
     history: Entity<HistoryView>,
     inspection: Entity<Inspection>,
     branches: Entity<BranchesView>,
@@ -71,6 +74,7 @@ impl FixtureBar {
             practice: None,
             empty: None,
             rebase: None,
+            graph: None,
             active,
             history,
             inspection,
@@ -92,6 +96,10 @@ impl FixtureBar {
                 .rebase
                 .get_or_insert_with(|| cx.new(|cx| Changes::new(Practice::linear(), cx)))
                 .clone(),
+            FixtureRepository::Graph => self
+                .graph
+                .get_or_insert_with(|| cx.new(|cx| Changes::new(Practice::diverged(), cx)))
+                .clone(),
         }
     }
 
@@ -104,6 +112,7 @@ impl FixtureBar {
             FixtureRepository::Merge => &self.practice,
             FixtureRepository::Empty => &self.empty,
             FixtureRepository::Rebase => &self.rebase,
+            FixtureRepository::Graph => &self.graph,
         };
         panel.as_ref()?.read(cx).practice().snapshot(id)
     }
@@ -112,8 +121,8 @@ impl FixtureBar {
         let panel = self.changes(cx);
         let practice = panel.read(cx).practice();
         let count = crate::domain::operations::changed_paths(&practice.state.files);
-        let graph = practice.graph();
         let refs = practice.references(self.active.references());
+        let graph = practice.graph(&refs);
         let lost = self.history.update(cx, |history, cx| {
             let selected = history.has_selection();
             history.show_fixture(graph, keep_position, cx);
@@ -176,6 +185,7 @@ impl Render for FixtureBar {
                     FixtureRepository::Merge,
                     FixtureRepository::Empty,
                     FixtureRepository::Rebase,
+                    FixtureRepository::Graph,
                 ]
                 .map(|fixture| {
                     div()

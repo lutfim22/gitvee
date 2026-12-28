@@ -1,4 +1,10 @@
-use std::{borrow::Cow, collections::HashMap, ops::Range};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
+
+use crate::domain::graph_refs::{BRANCH_COLOR_COUNT, STASH_COLOR};
 
 mod fixture;
 
@@ -19,6 +25,7 @@ pub(crate) struct Commit {
     pub(crate) author: Author,
     pub(crate) subject: Cow<'static, str>,
     pub(crate) oid: Option<String>,
+    pub(crate) is_stash: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,16 +37,33 @@ pub(crate) enum Segment {
     Boundary { from: usize, to: usize },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Trace {
+    pub(crate) accent: u8,
+    pub(crate) dashed: bool,
+}
+
+impl Trace {
+    fn branch(accent: u8) -> Self {
+        Self {
+            accent,
+            dashed: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct PendingLane {
     commit: usize,
     primary: bool,
+    trace: Trace,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Row {
     pub(crate) commit: Commit,
     pub(crate) lane: usize,
+    pub(crate) accent: u8,
     segments: Range<usize>,
 }
 
@@ -55,13 +79,27 @@ pub(crate) enum LayoutError {
 pub(crate) struct History {
     rows: Vec<Row>,
     segments: Vec<Segment>,
+    traces: Vec<Trace>,
     lane_count: usize,
+    commit_count: usize,
+    checkout_row: Option<usize>,
 }
 
 impl History {
     /// Accepts a page in child-before-parent order.
     /// A parent absent from the page ends at a visible boundary.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn layout(commits: Vec<Commit>) -> Result<Self, LayoutError> {
+        Self::layout_with_refs(commits, None, &HashMap::new())
+    }
+
+    pub(crate) fn layout_with_refs(
+        commits: Vec<Commit>,
+        checkout: Option<usize>,
+        colors: &HashMap<usize, u8>,
+    ) -> Result<Self, LayoutError> {
+        let commits = place_stashes(commits);
+        let commit_count = commits.iter().filter(|commit| !commit.is_stash).count();
         let mut positions = HashMap::with_capacity(commits.len());
         for (row, commit) in commits.iter().enumerate() {
             if positions.insert(commit.id, row).is_some() {
@@ -70,7 +108,9 @@ impl History {
         }
 
         let mut rows = Vec::with_capacity(commits.len());
+        let checkout_row = checkout.and_then(|id| positions.get(&id).copied());
         let mut segments = Vec::with_capacity(commits.len());
+        let mut traces = Vec::with_capacity(commits.len());
         let mut lanes = Vec::new();
         let mut lane_count = 0;
 
@@ -81,22 +121,48 @@ impl History {
             }
             let incoming = find_lane(&lanes, commit.id);
             let lane = incoming.unwrap_or_else(|| open_lane(&lanes));
+            let accent = if commit.is_stash {
+                STASH_COLOR
+            } else {
+                colors
+                    .get(&commit.id)
+                    .copied()
+                    .or_else(|| {
+                        incoming
+                            .and_then(|index| {
+                                lanes[index].map(|pending: PendingLane| pending.trace.accent)
+                            })
+                            .filter(|&accent| accent != STASH_COLOR)
+                    })
+                    .unwrap_or_else(|| fallback_color(lane))
+            };
+            let trace = Trace {
+                accent,
+                dashed: commit.is_stash,
+            };
             let start = segments.len();
+            let mut add = |segment, trace| {
+                segments.push(segment);
+                traces.push(trace);
+            };
 
             for (index, target) in lanes.iter_mut().enumerate() {
                 let Some(pending) = *target else { continue };
                 if pending.commit == commit.id {
-                    segments.push(if pending.primary {
-                        Segment::Incoming { lane: index }
-                    } else {
-                        Segment::Join {
-                            junction: lane,
-                            branch: index,
-                        }
-                    });
+                    add(
+                        if pending.primary {
+                            Segment::Incoming { lane: index }
+                        } else {
+                            Segment::Join {
+                                junction: lane,
+                                branch: index,
+                            }
+                        },
+                        pending.trace,
+                    );
                     *target = None;
                 } else {
-                    segments.push(Segment::Through { lane: index });
+                    add(Segment::Through { lane: index }, pending.trace);
                 }
             }
 
@@ -120,29 +186,54 @@ impl History {
                 }
 
                 let existing = find_lane(&lanes, parent);
-                let to = if parent_index == 0 {
-                    // Keep this line distinct until the shared ancestor. Its row draws the join.
-                    reserve_lane(&mut lanes, lane, parent, existing.is_none());
-                    lane
+                let (to, parent_trace) = if parent_index == 0 {
+                    // Keep each line distinct until the junction. The main
+                    // first-parent path owns shared history even when another
+                    // branch reached the pending ancestor first.
+                    let primary = if let Some(previous) = existing.filter(|_| trace.accent == 0) {
+                        let pending = lanes[previous].as_mut().expect("a pending lane");
+                        let promote = pending.trace.accent != 0;
+                        if promote {
+                            pending.primary = false;
+                        }
+                        promote
+                    } else {
+                        existing.is_none()
+                    };
+                    reserve_lane(&mut lanes, lane, parent, primary, trace);
+                    (lane, trace)
+                } else if let Some(to) = existing {
+                    (to, lanes[to].expect("a pending lane").trace)
                 } else {
-                    existing.unwrap_or_else(|| {
-                        let target = open_lane(&lanes);
-                        reserve_lane(&mut lanes, target, parent, true);
-                        target
-                    })
+                    let to = open_lane(&lanes);
+                    let parent_trace = Trace::branch(
+                        colors
+                            .get(&parent)
+                            .copied()
+                            .unwrap_or_else(|| fallback_color(to)),
+                    );
+                    reserve_lane(&mut lanes, to, parent, true, parent_trace);
+                    (to, parent_trace)
                 };
-                segments.push(Segment::Parent { from: lane, to });
+                add(Segment::Parent { from: lane, to }, parent_trace);
             }
 
             if missing {
                 let to = open_lane(&lanes);
-                segments.push(Segment::Boundary { from: lane, to });
+                add(
+                    Segment::Boundary { from: lane, to },
+                    Trace {
+                        dashed: true,
+                        ..trace
+                    },
+                );
                 lane_count = lane_count.max(to + 1);
             }
             lane_count = lane_count.max(lanes.len()).max(lane + 1);
             rows.push(Row {
                 commit,
                 lane,
+                accent,
                 segments: start..segments.len(),
             });
         }
@@ -150,7 +241,10 @@ impl History {
         Ok(Self {
             rows,
             segments,
+            traces,
             lane_count,
+            commit_count,
+            checkout_row,
         })
     }
 
@@ -168,23 +262,74 @@ impl History {
         &self.rows[start..end]
     }
 
+    pub(crate) fn commit_count(&self) -> usize {
+        self.commit_count
+    }
+
+    pub(crate) fn checkout_row(&self) -> Option<usize> {
+        self.checkout_row
+    }
+
+    pub(crate) fn styled_segments(&self, row: &Row) -> impl Iterator<Item = (Segment, Trace)> + '_ {
+        self.segments[row.segments.clone()]
+            .iter()
+            .copied()
+            .zip(self.traces[row.segments.clone()].iter().copied())
+    }
+
+    #[cfg(test)]
     pub(crate) fn segments(&self, row: &Row) -> &[Segment] {
         &self.segments[row.segments.clone()]
     }
 }
 
-fn find_lane(lanes: &[Option<PendingLane>], commit: usize) -> Option<usize> {
-    lanes.iter().position(|&target| {
-        target
-            == Some(PendingLane {
-                commit,
-                primary: true,
-            })
-    })
+fn place_stashes(commits: Vec<Commit>) -> Vec<Commit> {
+    if !commits.iter().any(|commit| commit.is_stash) {
+        return commits;
+    }
+    let (stashes, history): (Vec<_>, Vec<_>) =
+        commits.into_iter().partition(|commit| commit.is_stash);
+    let mut displayed: HashSet<_> = history.iter().map(|commit| commit.id).collect();
+    let mut by_base = HashMap::<_, Vec<_>>::new();
+    for stash in stashes {
+        if let Some(&base) = stash.parents.first()
+            && displayed.insert(stash.id)
+        {
+            by_base.entry(base).or_default().push(stash);
+        }
+    }
+    let mut rows = Vec::with_capacity(displayed.len());
+    for commit in history {
+        if let Some(stashes) = by_base.remove(&commit.id) {
+            rows.extend(stashes);
+        }
+        rows.push(commit);
+    }
+    rows
 }
 
-fn reserve_lane(lanes: &mut Vec<Option<PendingLane>>, lane: usize, commit: usize, primary: bool) {
-    let pending = Some(PendingLane { commit, primary });
+fn fallback_color(lane: usize) -> u8 {
+    1 + (lane % usize::from(BRANCH_COLOR_COUNT - 1)) as u8
+}
+
+fn find_lane(lanes: &[Option<PendingLane>], commit: usize) -> Option<usize> {
+    lanes
+        .iter()
+        .position(|target| target.is_some_and(|lane| lane.commit == commit && lane.primary))
+}
+
+fn reserve_lane(
+    lanes: &mut Vec<Option<PendingLane>>,
+    lane: usize,
+    commit: usize,
+    primary: bool,
+    trace: Trace,
+) {
+    let pending = Some(PendingLane {
+        commit,
+        primary,
+        trace,
+    });
     if lane == lanes.len() {
         lanes.push(pending);
     } else {
@@ -214,7 +359,63 @@ mod tests {
             },
             subject: "Test commit".into(),
             oid: None,
+            is_stash: false,
         }
+    }
+
+    #[test]
+    fn reused_lanes_keep_the_named_trace_and_stash_join_distinct() {
+        let mut stash = commit(5, &[2]);
+        stash.is_stash = true;
+        let graph = History::layout_with_refs(
+            vec![
+                commit(4, &[2]),
+                commit(3, &[]),
+                commit(2, &[1]),
+                commit(1, &[]),
+                stash,
+            ],
+            Some(3),
+            &HashMap::from([(4, 4), (3, 0)]),
+        )
+        .unwrap();
+        let rows = graph.rows_in(0..graph.len());
+        assert_eq!(
+            rows.iter().map(|row| row.commit.id).collect::<Vec<_>>(),
+            [4, 3, 5, 2, 1]
+        );
+        assert_eq!(graph.checkout_row(), Some(1));
+        assert_eq!(rows[1].accent, 0);
+        assert_eq!(rows[3].accent, 4);
+        assert!(
+            graph
+                .styled_segments(&rows[2])
+                .any(|(_, trace)| trace.dashed)
+        );
+        assert!(graph.styled_segments(&rows[3]).any(|(segment, trace)| {
+            matches!(segment, Segment::Join { .. }) && trace.accent == STASH_COLOR && trace.dashed
+        }));
+    }
+
+    #[test]
+    fn main_keeps_its_first_parent_trace_when_a_side_branch_arrives_first() {
+        let graph = History::layout_with_refs(
+            vec![
+                commit(4, &[2]),
+                commit(3, &[2]),
+                commit(2, &[1]),
+                commit(1, &[]),
+            ],
+            Some(3),
+            &HashMap::from([(4, 4), (3, 0)]),
+        )
+        .unwrap();
+        let rows = graph.rows_in(0..graph.len());
+        assert_eq!(rows[2].lane, rows[1].lane);
+        assert_eq!([rows[2].accent, rows[3].accent], [0, 0]);
+        assert!(graph.styled_segments(&rows[2]).any(|(segment, trace)| {
+            matches!(segment, Segment::Join { .. }) && trace.accent == 4
+        }));
     }
 
     #[test]
