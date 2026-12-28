@@ -255,6 +255,64 @@ impl Practice {
         }
     }
 
+    pub fn diverged() -> Self {
+        let id = |number| format!("{number:040x}");
+        let mut commits = synthetic_commits(8);
+        for (commit, (parents, subject)) in commits.iter_mut().zip([
+            (vec![3], "Remote-only review"),
+            (vec![4], "Unmerged local work"),
+            (vec![4], "Latest main change"),
+            (vec![3], "Former branch base"),
+            (vec![3], "Shared working base"),
+            (vec![2], "Common ancestor"),
+            (vec![1], "Add workspace"),
+            (vec![], "Initial commit"),
+        ]) {
+            commit.parents = parents;
+            commit.subject = subject.into();
+        }
+        let change = FileChange {
+            path: b"src/layout.rs".to_vec(),
+            area: Area::Unstaged,
+            code: 'M',
+        };
+        let mut practice = Self {
+            state: Status {
+                branch: Some("main".into()),
+                head: Some(id(6)),
+                files: vec![change.clone()],
+                stash: Some(id(10)),
+                ..Status::default()
+            },
+            branches: BTreeMap::from([("main".into(), id(6)), ("topic/layout".into(), id(7))]),
+            remote_branches: BTreeMap::from([("review".into(), id(8))]),
+            commits,
+            next: 11,
+            ..Self::empty()
+        };
+        for (id, base, subject) in [
+            (9, 7, "WIP on topic/layout"),
+            (10, 5, "WIP on deleted branch"),
+        ] {
+            practice.snapshots.insert(
+                id,
+                practice.capture(subject, std::iter::once(change.clone())),
+            );
+            practice.stashes.push((
+                Commit {
+                    id,
+                    parents: vec![base],
+                    author: practice.commits[0].author.clone(),
+                    subject: subject.into(),
+                    oid: None,
+                    is_stash: true,
+                },
+                vec![change.clone()],
+            ));
+        }
+        practice
+    }
+
     pub fn rebase_plan(&self, base: &str) -> Result<crate::domain::rebase::Plan, &'static str> {
         use crate::domain::rebase::{Candidate, MAX_STEPS, Plan, checkout};
 
@@ -283,13 +341,19 @@ impl Practice {
         Plan::new(branch, &format!("{base:040x}"), tip, commits)
     }
 
-    pub fn graph(&self) -> Arc<History> {
+    pub fn graph(&self, refs: &References) -> Arc<History> {
+        let checkout = self.state.head.as_deref().and_then(commit_number);
         let mut reachable: HashSet<_> = self
-            .state
-            .head
-            .as_deref()
-            .and_then(commit_number)
-            .into_iter()
+            .branches
+            .values()
+            .chain(self.remote_branches.values())
+            .filter_map(|id| commit_number(id))
+            .chain(checkout)
+            .chain(
+                self.stashes
+                    .iter()
+                    .filter_map(|(stash, _)| stash.parents.first().copied()),
+            )
             .collect();
         let commits = self
             .stashes
@@ -304,7 +368,14 @@ impl Practice {
                 Some(commit.clone())
             }))
             .collect();
-        Arc::new(History::layout(commits).expect("practice commits use ordered parent IDs"))
+        let colors = crate::domain::graph_refs::branch_colors(Some(refs))
+            .into_iter()
+            .filter_map(|(id, color)| Some((commit_number(id)?, color)))
+            .collect();
+        Arc::new(
+            History::layout_with_refs(commits, checkout, &colors)
+                .expect("practice commits use ordered parent IDs"),
+        )
     }
 
     pub fn references(&self, mut refs: References) -> References {
@@ -419,6 +490,7 @@ impl Practice {
                 initials: "PU".into(),
             },
             oid: None,
+            is_stash: true,
         };
         self.snapshots.insert(id, snapshot);
         self.stashes
@@ -466,6 +538,7 @@ impl Practice {
                 initials: "PU".into(),
             },
             oid: None,
+            is_stash: false,
         };
         let mut snapshot = self.capture(
             subject,

@@ -575,16 +575,28 @@ mod operations {
         let second = status(&root).unwrap().stash.unwrap();
         run_action(&root, Action::Switch, "main").unwrap();
 
-        let page = read_checkout_history(&root, Some(&main), PAGE_SIZE).unwrap();
+        let refs = read_references(&open_repository(&root).unwrap()).unwrap();
+        let load = |limit| {
+            let page = read_checkout_history(&root, Some(&main), limit).unwrap();
+            crate::application::layout_page(page, Some(&main), Some(&refs)).unwrap()
+        };
+        let prefix = load(1);
+        assert!(prefix.truncated);
+        assert_eq!(prefix.graph.checkout_row(), None);
+        let history = load(PAGE_SIZE);
+        let rows = history.graph.rows_in(0..history.graph.len());
         assert_eq!(
-            page.commits
-                .iter()
-                .map(|commit| commit.id.as_str())
+            rows.iter()
+                .map(|row| row.commit.oid.as_ref().unwrap())
                 .collect::<Vec<_>>(),
-            [&second, &first, &main]
+            [&second, &topic, &first, &main]
         );
-        assert_eq!(page.commits[0].parents, [topic]);
-        assert_eq!(page.commits[1].parents, std::slice::from_ref(&main));
+        assert_eq!(rows[0].commit.parents, [rows[1].commit.id]);
+        assert_eq!(rows[2].commit.parents, [rows[3].commit.id]);
+        assert_eq!(history.graph.checkout_row(), Some(3));
+        assert_eq!(history.graph.commit_count(), 2);
+        assert_eq!(rows[3].accent, 0);
+        assert_ne!(rows[1].accent, rows[3].accent);
         let stash = read_stash(&root, &first).unwrap();
         assert_eq!(stash.detail.parents, [main]);
         assert_eq!(
@@ -600,6 +612,68 @@ mod operations {
         let lines = read_patch(&root, &saved.revision, None, &stash.changes[1]).unwrap();
         assert_eq!(lines[0].text, "saved note");
         assert!(status(&root).unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn graph_reaches_remote_only_tips_detached_head_and_stashes_from_deleted_branches() {
+        let fixture = Fixture::new();
+        let root = fixture.init();
+        configure(&fixture, &root);
+        let record = |message: &str| {
+            fixture.git(&root, &["commit", "--allow-empty", "-m", message]);
+            status(&root).unwrap().head.unwrap()
+        };
+        let base = record("Initial base");
+        fixture.git(&root, &["switch", "-c", "topic/local"]);
+        let local = record("Unmerged local branch");
+        fixture.git(&root, &["switch", "-c", "remote-source", &base]);
+        let remote = record("Remote-only branch");
+        fixture.git(
+            &root,
+            &["update-ref", "refs/remotes/origin/review", &remote],
+        );
+        fixture.git(&root, &["switch", "-c", "deleted-branch", &base]);
+        let deleted_base = record("Former branch base");
+        fs::write(root.join("draft.txt"), "Saved draft\n").unwrap();
+        run_action(&root, Action::Stash, "").unwrap();
+        let stash = status(&root).unwrap().stash.unwrap();
+        fixture.git(&root, &["switch", "--detach", &base]);
+        let detached = record("Detached work");
+        fixture.git(&root, &["branch", "-D", "deleted-branch", "remote-source"]);
+
+        let page = read_checkout_history(&root, Some(&detached), PAGE_SIZE).unwrap();
+        assert!(!page.truncated);
+        let refs = read_references(&open_repository(&root).unwrap()).unwrap();
+        let graph = crate::application::layout_page(page, Some(&detached), Some(&refs))
+            .unwrap()
+            .graph;
+        let rows = graph.rows_in(0..graph.len());
+        let find = |oid: &str| {
+            rows.iter()
+                .position(|row| row.commit.oid.as_deref() == Some(oid))
+                .unwrap()
+        };
+        assert_eq!(graph.commit_count(), 5);
+        assert_ne!(rows[find(&local)].accent, rows[find(&remote)].accent);
+        assert_eq!(graph.checkout_row(), Some(find(&detached)));
+        assert_eq!(find(&stash) + 1, find(&deleted_base));
+        assert_eq!(
+            rows[find(&stash)].commit.parents,
+            [rows[find(&deleted_base)].commit.id]
+        );
+        assert_eq!(
+            status(&root).unwrap().head.as_deref(),
+            Some(detached.as_str())
+        );
+        let focused = read_stash_history(&root, &stash, PAGE_SIZE).unwrap();
+        let focused = crate::application::layout_page(focused, None, Some(&refs))
+            .unwrap()
+            .graph;
+        assert_eq!(focused.len(), 3);
+        assert_eq!(
+            focused.rows_in(0..1)[0].commit.oid.as_deref(),
+            Some(stash.as_str())
+        );
     }
 
     #[test]

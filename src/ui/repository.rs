@@ -6,17 +6,17 @@ use gpui::{
 
 use crate::{
     application::{RepositoryContents, RepositorySession, layout_page, load_repository},
-    domain::Reference,
+    domain::{Reference, ReferenceKind},
     git::{
         Head, MAX_HISTORY_ROWS, OpenError, PAGE_SIZE, Repository, read_checkout_history,
-        read_history_at,
+        read_history_at, read_references, read_stash_history,
     },
 };
 
 use super::{
     branches::{BranchesView, ReferenceState},
     control,
-    history::{HistoryState, HistoryView, MoreHistory},
+    history::{CHECKOUT_SCOPE, HistoryState, HistoryView, MoreHistory},
     inspection::{Inspection, InspectionState},
 };
 
@@ -27,14 +27,16 @@ struct HistoryScope {
     label: String,
     tip: Option<String>,
     limit: usize,
+    stash: bool,
 }
 
 impl HistoryScope {
     fn checkout(repository: &Repository) -> Self {
         Self {
-            label: "HEAD".into(),
+            label: CHECKOUT_SCOPE.into(),
             tip: repository.revision.clone(),
             limit: PAGE_SIZE,
+            stash: false,
         }
     }
 }
@@ -193,7 +195,7 @@ impl RepositoryBar {
                         && bar
                             .scope
                             .as_ref()
-                            .is_some_and(|scope| scope.label != "HEAD");
+                            .is_some_and(|scope| scope.label != CHECKOUT_SCOPE);
                     let mut selection_lost = false;
                     if !keep_scope {
                         bar.reset_scope();
@@ -213,7 +215,7 @@ impl RepositoryBar {
                             if !keep_position {
                                 view.set_working_tree(0, cx);
                             }
-                            view.show_local(history, "HEAD".into(), keep_position, cx);
+                            view.show_local(history, CHECKOUT_SCOPE.into(), keep_position, cx);
                             selection_lost = keep_position && selected && !view.has_selection();
                         }
                         if let Some(count) = count {
@@ -329,7 +331,7 @@ impl RepositoryBar {
         if self.scope_pending {
             return;
         }
-        let root = active.root.clone();
+        let repository = active.clone();
         self.scope_request = self.scope_request.wrapping_add(1);
         let request = self.scope_request;
         self.scope_pending = true;
@@ -339,17 +341,30 @@ impl RepositoryBar {
         cx.notify();
         let tip = scope.tip.clone();
         let limit = scope.limit;
-        let checkout = scope.label == "HEAD";
+        let checkout = scope.label == CHECKOUT_SCOPE;
+        let stash = scope.stash;
         let read = cx.background_executor().spawn(async move {
-            let read = if checkout {
-                read_checkout_history
+            let root = &repository.root;
+            let references = read_references(&repository);
+            let page = if checkout {
+                read_checkout_history(root, tip.as_deref(), limit)
+            } else if let (true, Some(tip)) = (stash, tip.as_deref()) {
+                read_stash_history(root, tip, limit)
             } else {
-                read_history_at
+                read_history_at(root, tip.as_deref(), limit)
             };
-            read(&root, tip.as_deref(), limit).and_then(layout_page)
+            let head = checkout.then_some(tip.as_deref()).flatten();
+            let detached = matches!(repository.head, Head::Detached(_))
+                .then_some(repository.revision)
+                .flatten();
+            (
+                page.and_then(|page| layout_page(page, head, references.as_ref().ok())),
+                references,
+                detached,
+            )
         });
         cx.spawn(async move |bar, cx| {
-            let result = read.await;
+            let (result, references, detached) = read.await;
             let _ = bar.update(cx, |bar, cx| {
                 if request != bar.scope_request {
                     return;
@@ -363,13 +378,22 @@ impl RepositoryBar {
                         }
                         bar.history.update(cx, |view, cx| {
                             view.show_local(Ok(history), scope.label.clone(), keep_position, cx);
+                            view.show_reference_labels(
+                                references.as_ref().ok(),
+                                detached.as_deref(),
+                                cx,
+                            );
                             if !keep_position
-                                && scope.label != "HEAD"
+                                && scope.label != CHECKOUT_SCOPE
                                 && let Some(tip) = &scope.tip
                             {
                                 view.reveal(tip, cx);
                             }
                         });
+                        if let Ok(references) = references {
+                            bar.branches
+                                .update(cx, |view, cx| view.update_references(references, cx));
+                        }
                         bar.reference = None;
                         bar.scope = Some(scope);
                     }
@@ -443,7 +467,7 @@ impl Render for RepositoryBar {
                     || self
                         .scope
                         .as_ref()
-                        .is_some_and(|scope| scope.label != "HEAD"),
+                        .is_some_and(|scope| scope.label != CHECKOUT_SCOPE),
                 |bar| bar.child(self.scope_controls(cx)),
             )
             .children(
@@ -525,6 +549,7 @@ impl RepositoryBar {
                     label: reference.name.clone(),
                     tip: reference.tip.clone(),
                     limit: PAGE_SIZE,
+                    stash: reference.kind == ReferenceKind::Stash,
                 };
                 control(
                     "view-reference-history",
@@ -537,10 +562,10 @@ impl RepositoryBar {
             .when(
                 self.scope
                     .as_ref()
-                    .is_some_and(|scope| scope.label != "HEAD"),
+                    .is_some_and(|scope| scope.label != CHECKOUT_SCOPE),
                 |bar| {
                     bar.child(
-                        control("view-head-history", "Back to HEAD").on_click(cx.listener(
+                        control("view-head-history", "All branches").on_click(cx.listener(
                             |bar, _, _, cx| {
                                 if let Some(scope) =
                                     bar.session.active.as_ref().map(HistoryScope::checkout)

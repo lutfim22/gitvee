@@ -6,6 +6,7 @@ mod references;
 
 pub(crate) use history::{
     HistoryPage, MAX_HISTORY_ROWS, PAGE_SIZE, read_checkout_history, read_history_at,
+    read_stash_history,
 };
 pub(crate) use inspection::{
     StashDetails, UntrackedFiles, read_changes, read_commit, read_file_history, read_patch,

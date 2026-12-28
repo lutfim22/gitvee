@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    domain::References,
+    domain::{References, graph_refs::branch_colors},
     git::{
         HistoryPage, MetadataError, OpenError, Repository, open_repository, read_checkout_history,
         read_references,
@@ -28,9 +28,15 @@ pub(crate) fn load_repository(
     limit: usize,
 ) -> Result<(Repository, RepositoryContents), OpenError> {
     let repository = open_repository(folder)?;
-    let history = read_checkout_history(&repository.root, repository.revision.as_deref(), limit)
-        .and_then(layout_page);
     let references = read_references(&repository);
+    let history = read_checkout_history(&repository.root, repository.revision.as_deref(), limit)
+        .and_then(|page| {
+            layout_page(
+                page,
+                repository.revision.as_deref(),
+                references.as_ref().ok(),
+            )
+        });
     Ok((
         repository,
         RepositoryContents {
@@ -40,7 +46,11 @@ pub(crate) fn load_repository(
     ))
 }
 
-pub(crate) fn layout_page(page: HistoryPage) -> Result<LocalHistory, MetadataError> {
+pub(crate) fn layout_page(
+    page: HistoryPage,
+    checkout: Option<&str>,
+    references: Option<&References>,
+) -> Result<LocalHistory, MetadataError> {
     // Keep topology IDs separate from the abbreviated hashes displayed in the UI.
     let mut ids = HashMap::new();
     let mut id_for = |oid: &str| {
@@ -77,10 +87,16 @@ pub(crate) fn layout_page(page: HistoryPage) -> Result<LocalHistory, MetadataErr
                 },
                 subject: record.subject.into(),
                 oid: Some(record.id),
+                is_stash: record.is_stash,
             }
         })
         .collect();
-    let graph = History::layout(commits).map_err(|err| match err {
+    let checkout = checkout.and_then(|oid| ids.get(oid).copied());
+    let colors = branch_colors(references)
+        .into_iter()
+        .filter_map(|(oid, color)| Some((*ids.get(oid)?, color)))
+        .collect();
+    let graph = History::layout_with_refs(commits, checkout, &colors).map_err(|err| match err {
         LayoutError::SegmentLimit => MetadataError::OutputLimit,
         _ => MetadataError::InvalidMetadata,
     })?;

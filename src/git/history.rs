@@ -19,6 +19,7 @@ pub(crate) struct HistoryCommit {
     pub(crate) parents: Vec<String>,
     pub(crate) author: String,
     pub(crate) subject: String,
+    pub(crate) is_stash: bool,
 }
 
 #[cfg(test)]
@@ -37,44 +38,58 @@ pub(crate) fn read_history_at(
             truncated: false,
         });
     };
-    let revision = parse_id(revision.as_bytes()).ok_or(MetadataError::InvalidMetadata)?;
-    let limit = limit.min(MAX_HISTORY_ROWS);
-    let git = find_git().ok_or(MetadataError::ReadFailed)?;
-    let output = read_metadata(
-        command(&git, root)
-            .args([
-                "log",
-                "--no-show-signature",
-                "--no-notes",
-                "--no-decorate",
-                "--no-patch",
-                "--no-color",
-                "--topo-order",
-                "--encoding=UTF-8",
-                "--format=%H%x00%P%x00%an%x00%s",
-                "-z",
-            ])
-            .arg(format!("--max-count={}", limit + 1))
-            .arg(revision)
-            .arg("--"),
-        MAX_OUTPUT_BYTES,
-    )?;
-
-    parse_page(&output, limit)
+    read_log(root, [revision], false, limit)
 }
 
-// Stash index and untracked parents describe stored data. In the history view,
-// connect each stash only to the commit on which it was created.
+fn read_log<'a>(
+    root: &Path,
+    tips: impl IntoIterator<Item = &'a str>,
+    all_branches: bool,
+    limit: usize,
+) -> Result<HistoryPage, MetadataError> {
+    let limit = limit.min(MAX_HISTORY_ROWS);
+    let git = find_git().ok_or(MetadataError::ReadFailed)?;
+    let mut query = command(&git, root);
+    query
+        .args([
+            "log",
+            "--no-show-signature",
+            "--no-notes",
+            "--no-decorate",
+            "--no-patch",
+            "--no-color",
+            "--topo-order",
+            "--encoding=UTF-8",
+            "--format=%H%x00%P%x00%an%x00%s",
+            "-z",
+        ])
+        .arg(format!("--max-count={}", limit + 1));
+    if all_branches {
+        query.args(["--branches", "--remotes"]);
+    }
+    for tip in tips {
+        query.arg(parse_id(tip.as_bytes()).ok_or(MetadataError::InvalidMetadata)?);
+    }
+    query.arg("--");
+
+    parse_page(&read_metadata(&mut query, MAX_OUTPUT_BYTES)?, limit)
+}
+
+/// Stash snapshots have internal index and untracked parents. Only the
+/// original base belongs to the history below a stash marker.
+fn stash_record(mut record: HistoryCommit) -> HistoryCommit {
+    record.parents.truncate(1);
+    record.is_stash = true;
+    record
+}
+
 pub(crate) fn read_checkout_history(
     root: &Path,
     revision: Option<&str>,
     limit: usize,
 ) -> Result<HistoryPage, MetadataError> {
-    let mut page = read_history_at(root, revision, limit)?;
-    let Some(git) = find_git() else {
-        return Ok(page);
-    };
     const STASH_LIMIT: usize = 64;
+    let git = find_git().ok_or(MetadataError::ReadFailed)?;
     let stashes = read_metadata(
         command(&git, root).args([
             "stash",
@@ -87,24 +102,47 @@ pub(crate) fn read_checkout_history(
         ]),
         MAX_OUTPUT_BYTES,
     )
-    .and_then(|output| parse_page(&output, STASH_LIMIT));
-    if let Ok(stashes) = stashes {
-        let mut ids: std::collections::HashSet<_> = page
-            .commits
-            .iter()
-            .map(|commit| commit.id.clone())
-            .collect();
-        let mut rows = stashes
-            .commits
-            .into_iter()
-            .filter_map(|mut stash| {
-                stash.parents.truncate(1);
-                ids.insert(stash.id.clone()).then_some(stash)
-            })
-            .collect::<Vec<_>>();
-        rows.append(&mut page.commits);
-        page.commits = rows;
-    }
+    .and_then(|output| parse_page(&output, STASH_LIMIT))
+    .map_or_else(|_| Vec::new(), |page| page.commits);
+
+    let page = read_log(
+        root,
+        revision.into_iter().chain(
+            stashes
+                .iter()
+                .filter_map(|stash| stash.parents.first().map(String::as_str)),
+        ),
+        true,
+        limit,
+    );
+    let mut page = match page {
+        // A missing stash base must not hide the branch graph. Stashes with
+        // a loaded base can still be placed in the fallback page.
+        Err(MetadataError::ReadFailed) if !stashes.is_empty() => {
+            read_log(root, revision, true, limit)?
+        }
+        other => other?,
+    };
+    page.commits.extend(stashes.into_iter().map(stash_record));
+    Ok(page)
+}
+
+pub(crate) fn read_stash_history(
+    root: &Path,
+    revision: &str,
+    limit: usize,
+) -> Result<HistoryPage, MetadataError> {
+    let stash = read_log(root, [revision], false, 1)?
+        .commits
+        .into_iter()
+        .next()
+        .ok_or(MetadataError::InvalidMetadata)?;
+    let base = stash
+        .parents
+        .first()
+        .ok_or(MetadataError::InvalidMetadata)?;
+    let mut page = read_log(root, [base.as_str()], false, limit)?;
+    page.commits.push(stash_record(stash));
     Ok(page)
 }
 
@@ -139,6 +177,7 @@ fn parse_page(output: &[u8], limit: usize) -> Result<HistoryPage, MetadataError>
                 parents,
                 author: String::from_utf8_lossy(author).into_owned(),
                 subject: String::from_utf8_lossy(subject).into_owned(),
+                is_stash: false,
             });
         }
     }

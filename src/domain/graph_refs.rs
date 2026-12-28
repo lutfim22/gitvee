@@ -2,6 +2,58 @@ use std::collections::HashMap;
 
 use super::{Reference, ReferenceKind, References};
 
+pub(crate) const BRANCH_COLOR_COUNT: u8 = 10;
+pub(crate) const STASH_COLOR: u8 = BRANCH_COLOR_COUNT;
+
+pub(crate) fn branch_colors(references: Option<&References>) -> HashMap<&str, u8> {
+    let mut branches: Vec<_> = references
+        .into_iter()
+        .flat_map(|data| &data.entries)
+        .filter(|reference| {
+            matches!(
+                reference.kind,
+                ReferenceKind::Branch | ReferenceKind::Remote
+            )
+        })
+        .collect();
+    branches.sort_unstable_by(|left, right| {
+        let rank = |reference: &Reference| match reference.kind {
+            ReferenceKind::Branch if reference.name == "main" => 0,
+            ReferenceKind::Branch => 1,
+            _ => 2,
+        };
+        rank(left)
+            .cmp(&rank(right))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    let mut colors = HashMap::new();
+    let mut used = [false; BRANCH_COLOR_COUNT as usize];
+    for branch in branches {
+        let Some(tip) = branch.tip.as_deref() else {
+            continue;
+        };
+        colors.entry(tip).or_insert_with(|| {
+            let color = if branch.kind == ReferenceKind::Branch && branch.name == "main" {
+                0
+            } else {
+                // Seed the palette by name, so paging and checkout order do not recolor it.
+                let hash = branch.name.bytes().fold(2166136261u32, |hash, byte| {
+                    (hash ^ u32::from(byte)).wrapping_mul(16777619)
+                });
+                let slots = BRANCH_COLOR_COUNT - 1;
+                let start = (hash % u32::from(slots)) as u8;
+                (0..slots)
+                    .map(|offset| 1 + (start + offset) % slots)
+                    .find(|&color| !used[color as usize])
+                    .unwrap_or(1 + start)
+            };
+            used[color as usize] = true;
+            color
+        });
+    }
+    colors
+}
+
 #[derive(Default)]
 pub(crate) struct CommitRefs {
     pub(crate) refs: Vec<Reference>,

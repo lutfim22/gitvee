@@ -98,7 +98,7 @@ impl WorkspaceView {
         cx.subscribe(&history, |view, _, event: &history::CommitSelected, cx| {
             #[cfg(target_arch = "wasm32")]
             let fixture = view.repository.read(cx).snapshot(event.0.id, cx);
-            let stash = view.history.read(cx).is_stash(&event.0);
+            let stash = event.0.is_stash;
             view.inspection.update(cx, |inspection, cx| {
                 inspection.select_commit(
                     &event.0,
