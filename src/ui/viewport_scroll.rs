@@ -48,7 +48,9 @@ impl ViewportScroll {
             .aria_label(label)
             .track_focus(&focus)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                focus.focus(window, cx)
+                if !focus.contains_focused(window, cx) {
+                    focus.focus(window, cx);
+                }
             })
             .on_key_down(move |event, window, cx| {
                 if !event.keystroke.modifiers.modified()

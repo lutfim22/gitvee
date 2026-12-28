@@ -26,16 +26,19 @@ The top bar identifies the repository, checkout, and worktree. The selected repo
 
 The graph is the central surface. Side panels can collapse and resize through splitters with accessible labels and keyboard controls. Save desktop panel sizes and visibility when Phase 1 settings are available. Start with graphite surfaces, a cool selection tint, and the existing lane palette. Use circular initials for authors, solid junction marks for merges, and rounded branch corners. Keep lane color distinct from row selection and include a text or shape cue for current refs.
 
-Selecting a file opens a diff below the graph across the center and right panes. The commit header and changed files stay visible above it. Keep the graph viewport anchored to the visible selected row where possible while the split opens. Closing the diff restores the graph's size, selection, and scroll context. The expanded diff can temporarily fill the main area to make wide patches readable. Restore the same split and selection when it closes.
+Selecting a file replaces the reference and graph panes with a diff. The right pane keeps the commit metadata and files available for quick comparison. Opening Working Tree uses the same placement for the current file and the staged, unstaged, untracked, or conflicted file list. Closing the review restores the graph's selection and scroll position.
 
 ```text
-┌───────────────┬──────────────────────────────┬───────────────────┐
-│ References    │ History · selected commit    │ Commit and files  │
-│               ├──────────────────────────────┴───────────────────┤
-│               │ src/parser.rs · 36b782c vs parent   [Expand] [×] │
-│               │ Old line   New line   Patch                      │
-└───────────────┴──────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────┬───────────────────┐
+│ Back to history      File history            │ Commit metadata   │
+│ src/parser.rs        Comparison with parent  ├───────────────────┤
+│ Old line   New line   Patch                  │ Changed files     │
+│                                              │   src/parser.rs   │
+│                                              │   src/history.rs  │
+└──────────────────────────────────────────────┴───────────────────┘
 ```
+
+Drag the dividers between side panes or the edges of individual history columns to resize them. Drag the horizontal divider to give commit metadata or the conflict source panes more vertical space. Focus a divider with Tab and use the corresponding arrow keys to adjust it. The Graph column fits its active lanes at minimum width, and wider tables scroll horizontally. Side pane widths and visibility are saved on Windows. Column and vertical sizes apply to the active session.
 
 ## Android layout
 
@@ -58,7 +61,7 @@ Tap commit     → Commit details and files
 Tap file       → Diff → Back to files → Back to History
 ```
 
-In portrait, references open as a dismissible sheet, and commit details and diff each get the full main area. Keep an explicit Back control in detail and diff. Preserve the previous selection and scroll position when navigating back. Reserve at least 44 CSS pixels for primary touch controls and keep decorative gestures optional. Use the graph and references side by side in landscape when both have room. On wider screens, show all three panes when their minimum widths fit. Landscape phone layouts may present the diff full-width when vertical space is limited. Rotation changes placement while keeping the active repository, commit, file, and logical destination.
+In portrait, references open as a dismissible sheet, and commit details and diff each get the full main area. Keep an explicit Back control in detail and diff. Preserve the previous selection and scroll position when navigating back. Reserve at least 44 CSS pixels for primary touch controls and keep decorative gestures optional. Use the graph and references side by side in landscape when both have room. On wider screens, show all three panes when their minimum widths fit. From 740 logical pixels wide, file review keeps the file list beside the diff. On narrower screens, use **Back to files** for a commit diff and **Files** for a Working Tree diff. Rotation changes placement while keeping the active repository, commit, file, and logical destination.
 
 ## Selection and navigation
 
@@ -92,7 +95,7 @@ Keep the graph layout, branch and diff virtualization, and native repository rea
 - **Read-only behavior.** Use disposable fixtures for branch tips inside and outside the loaded history page, root and merge commits, renamed and binary files, and a linked worktree. Verify Git reads preserve the index, HEAD, and working files. Exercise stale responses while changing selection or repository.
 - **Performance.** Compare equivalent Windows release builds on the same machine and fixture. Record startup, idle memory and CPU, graph responsiveness, and diff-open latency using the [Windows benchmark protocol](WINDOWS_BENCHMARK.md). Check 100,000-row virtualization while panels open and close. Keep the synthetic and real-repository measurements separate.
 
-The design review resolves the placement of references and commit details, the split diff on desktop, and the Back behavior on Android. Phase 1 exits when GitVee can open and explore real local repositories safely, and its topology and large-history tests pass.
+The design review resolves the placement of references and commit details, the full-height diff with a persistent file list on wide screens, and the Back behavior on Android. Phase 1 exits when GitVee can open and explore real local repositories safely, and its topology and large-history tests pass.
 
 ## Graph coverage review
 

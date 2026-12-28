@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::{collections::VecDeque, path::PathBuf};
 
 use gpui::{
-    Context, Div, Entity, EventEmitter, IntoElement, Render, Window, div, prelude::*, px, rgb,
-    uniform_list,
+    Context, Div, Entity, EventEmitter, IntoElement, Render, UniformListScrollHandle, Window, div,
+    prelude::*, px, rgb, uniform_list,
 };
 
 use crate::{
@@ -12,7 +12,11 @@ use crate::{
     graph::Commit,
 };
 
-use super::{control, diff::DiffView};
+use super::{
+    control,
+    diff::DiffView,
+    splitter::{Axis, resize_handle},
+};
 
 #[cfg(target_arch = "wasm32")]
 use super::changes::fixture::FixtureChange;
@@ -29,12 +33,12 @@ pub(super) enum Destination {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct InspectionState {
     destination: Destination,
-    expanded: bool,
     diff: Entity<DiffView>,
     detail: Option<Rc<CommitDetails>>,
     untracked: Option<crate::git::UntrackedFiles>,
     stash: bool,
     files: Rc<Vec<ChangedFile>>,
+    file_scroll: UniformListScrollHandle,
     file: Option<usize>,
     parent: usize,
     message: &'static str,
@@ -46,15 +50,16 @@ type PendingRead = Box<dyn FnOnce(&mut Inspection, &mut Context<Inspection>)>;
 
 pub(super) struct Inspection {
     pub(super) destination: Destination,
-    pub(super) expanded: bool,
     pub(super) diff: Entity<DiffView>,
     detail: Option<Rc<CommitDetails>>,
+    metadata_height: Option<gpui::Pixels>,
     #[cfg(not(target_arch = "wasm32"))]
     untracked: Option<crate::git::UntrackedFiles>,
     pub(super) stash: bool,
     #[cfg(target_arch = "wasm32")]
     fixture: Option<FixtureChange>,
     files: Rc<Vec<ChangedFile>>,
+    file_scroll: UniformListScrollHandle,
     file: Option<usize>,
     parent: usize,
     message: &'static str,
@@ -76,15 +81,16 @@ impl Inspection {
     pub(super) fn new(diff: Entity<DiffView>) -> Self {
         Self {
             destination: Destination::Graph,
-            expanded: false,
             diff,
             detail: None,
+            metadata_height: None,
             #[cfg(not(target_arch = "wasm32"))]
             untracked: None,
             stash: false,
             #[cfg(target_arch = "wasm32")]
             fixture: None,
             files: Rc::default(),
+            file_scroll: UniformListScrollHandle::new(),
             file: None,
             parent: 0,
             message: "Select a commit in the graph.",
@@ -122,12 +128,12 @@ impl Inspection {
         };
         InspectionState {
             destination,
-            expanded: self.expanded,
             diff: self.diff.clone(),
             detail: self.detail.clone(),
             untracked: self.untracked.clone(),
             stash: self.stash,
             files: self.files.clone(),
+            file_scroll: self.file_scroll.clone(),
             file: self.file,
             parent: self.parent,
             message,
@@ -145,12 +151,12 @@ impl Inspection {
         self.advance_request();
         self.root = Some(root);
         self.destination = state.destination;
-        self.expanded = state.expanded;
         self.diff = state.diff;
         self.detail = state.detail;
         self.untracked = state.untracked;
         self.stash = state.stash;
         self.files = state.files;
+        self.file_scroll = state.file_scroll;
         self.file = state.file;
         self.parent = state.parent;
         self.message = state.message;
@@ -273,15 +279,14 @@ impl Inspection {
             Destination::Diff => Destination::Commit,
             _ => Destination::Graph,
         };
-        self.expanded = false;
         cx.notify();
     }
 
     fn clear_files(&mut self) {
         self.files = Rc::default();
+        self.file_scroll = UniformListScrollHandle::new();
         self.file = None;
         self.file_history = None;
-        self.expanded = false;
     }
 
     fn fixture_files(&mut self) {
@@ -556,7 +561,7 @@ impl Inspection {
 }
 
 impl Render for Inspection {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
             .size_full()
             .min_w_0()
@@ -576,11 +581,16 @@ impl Render for Inspection {
         let file_count = files.len();
         let active_file = self.file;
         let weak = cx.weak_entity();
+        let max_metadata = (window.viewport_size().height * 0.45).max(px(72.));
+        let metadata_height = self
+            .metadata_height
+            .unwrap_or(px(178.))
+            .clamp(px(72.), max_metadata);
         panel
             .child(
                 div()
                     .id("commit-metadata")
-                    .max_h(px(190.))
+                    .h(metadata_height)
                     .overflow_y_scroll()
                     .p_4()
                     .flex_shrink_0()
@@ -600,16 +610,29 @@ impl Render for Inspection {
                             .text_color(rgb(0x9baec3))
                             .child(detail.date.clone()),
                     )
-                    .child(parent_controls(detail, self.parent, cx)),
+                    .child(parent_controls(detail, self.parent, cx))
+                    .when(!self.stash, |metadata| {
+                        let base = detail.id.clone();
+                        metadata.child(
+                            control("plan-interactive-rebase", "Plan interactive rebase")
+                                .mt_2()
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(PlanRebase(base.clone()))
+                                })),
+                        )
+                    }),
             )
-            .when(!self.stash, |panel| {
-                let base = detail.id.clone();
-                panel.child(div().px_4().pt_2().flex_shrink_0().child(
-                    control("plan-interactive-rebase", "Plan interactive rebase").on_click(
-                        cx.listener(move |_, _, _, cx| cx.emit(PlanRebase(base.clone()))),
-                    ),
-                ))
-            })
+            .child(resize_handle(
+                "commit-metadata-splitter",
+                "Resize commit metadata",
+                Axis::Vertical,
+                move || metadata_height,
+                cx,
+                move |view, size, cx| {
+                    view.metadata_height = Some(size.clamp(px(72.), max_metadata));
+                    cx.notify();
+                },
+            ))
             .child(
                 div()
                     .px_4()
@@ -654,7 +677,8 @@ impl Render for Inspection {
                             .collect()
                     })
                     .flex_1()
-                    .min_h_0(),
+                    .min_h_0()
+                    .track_scroll(&self.file_scroll),
                 )
             })
     }

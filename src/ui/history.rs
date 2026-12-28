@@ -1,8 +1,9 @@
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{borrow::Cow, cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui::{
-    AnyElement, Context, Div, EventEmitter, IntoElement, PathBuilder, Render, Rgba, Role,
-    SharedString, WeakEntity, Window, canvas, div, point, prelude::*, px, rgb, uniform_list,
+    AnyElement, Context, Div, EventEmitter, IntoElement, PathBuilder, Pixels, Render, Rgba, Role,
+    ScrollHandle, SharedString, WeakEntity, Window, canvas, div, point, prelude::*, px, rgb,
+    uniform_list,
 };
 
 use crate::{
@@ -18,6 +19,7 @@ use crate::{application::LocalHistory, git::MetadataError};
 
 use super::{
     MONOSPACE_FONT, group_digits,
+    splitter::{Axis, resize_handle},
     viewport_scroll::{RAIL_WIDTH, ViewportScroll},
 };
 
@@ -57,6 +59,7 @@ pub(super) struct HistoryState {
     selected: Option<usize>,
     working_tree: usize,
     scroll: ViewportScroll,
+    horizontal_scroll: ScrollHandle,
     scope: String,
 }
 
@@ -74,6 +77,8 @@ pub(crate) struct HistoryView {
     paging: bool,
     truncated: bool,
     scroll: ViewportScroll,
+    horizontal_scroll: ScrollHandle,
+    column_widths: [Option<Pixels>; 5],
 }
 
 impl HistoryView {
@@ -107,6 +112,8 @@ impl HistoryView {
             paging: false,
             truncated: false,
             scroll: ViewportScroll::new(focus),
+            horizontal_scroll: ScrollHandle::new(),
+            column_widths: [None; 5],
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -120,6 +127,7 @@ impl HistoryView {
         if !keep_position {
             self.selected = None;
             self.scroll.reset();
+            self.horizontal_scroll = ScrollHandle::new();
         }
         self.paging = false;
         self.local = true;
@@ -152,6 +160,7 @@ impl HistoryView {
             selected: self.selected,
             working_tree: self.working_tree,
             scroll: self.scroll.clone(),
+            horizontal_scroll: self.horizontal_scroll.clone(),
             scope: self.scope.clone(),
         }
     }
@@ -166,6 +175,7 @@ impl HistoryView {
         self.selected = state.selected;
         self.working_tree = state.working_tree;
         self.scroll = state.scroll;
+        self.horizontal_scroll = state.horizontal_scroll;
         self.scope = state.scope;
         self.paging = false;
         cx.notify();
@@ -187,6 +197,8 @@ impl HistoryView {
             paging: false,
             truncated: false,
             scroll: ViewportScroll::new(focus),
+            horizontal_scroll: ScrollHandle::new(),
+            column_widths: [None; 5],
         }
     }
 
@@ -201,6 +213,7 @@ impl HistoryView {
             self.selected = None;
             self.working_tree = 0;
             self.scroll.reset();
+            self.horizontal_scroll = ScrollHandle::new();
         }
         self.replace_history(Ok(graph), keep_position);
         cx.notify();
@@ -425,12 +438,10 @@ impl Render for HistoryView {
                 })
                 .into_any_element(),
             Some(Ok(history)) => render_history(
+                self,
                 Arc::clone(history),
-                &self.scroll,
                 (compact, window.viewport_size().width < px(550.)),
-                self.reference_labels.clone(),
-                self.selected,
-                cx.weak_entity(),
+                cx,
                 (working_tree, self.wip_index()),
             ),
             Some(Err(message)) => div().p_6().child(*message).into_any_element(),
@@ -558,11 +569,83 @@ impl Render for HistoryView {
 }
 
 #[derive(Clone, Copy)]
+enum Column {
+    References,
+    Graph,
+    Commit,
+    Subject,
+    Author,
+}
+
+#[derive(Clone, Copy)]
 struct HistoryColumns {
-    refs_width: gpui::Pixels,
-    graph_width: gpui::Pixels,
-    id_width: gpui::Pixels,
-    compact: bool,
+    refs_width: Pixels,
+    graph_width: Pixels,
+    id_width: Pixels,
+    subject_width: Option<Pixels>,
+    author_width: Pixels,
+}
+
+fn subject_cell(cell: Div, width: Option<Pixels>) -> Div {
+    match width {
+        Some(width) => cell.w(width).flex_shrink_0(),
+        None => cell.flex_1(),
+    }
+}
+
+fn column_header(
+    column: Column,
+    width: Option<Pixels>,
+    minimum: Pixels,
+    cx: &Context<HistoryView>,
+) -> Div {
+    let (id, title, label, max) = match column {
+        Column::References => ("refs-column", "Refs", "Resize refs column", 360.),
+        Column::Graph => ("graph-column", "Graph", "Resize graph column", 640.),
+        Column::Commit => ("commit-column", "Commit", "Resize commit column", 240.),
+        Column::Subject => ("subject-column", "Subject", "Resize subject column", 1200.),
+        Column::Author => ("author-column", "Author", "Resize author column", 360.),
+    };
+    let measured = Rc::new(Cell::new(width.unwrap_or(minimum)));
+    subject_cell(
+        div()
+            .relative()
+            .h_full()
+            .flex()
+            .items_center()
+            .px_2()
+            .min_w(minimum)
+            .child(title),
+        width,
+    )
+    .child(
+        canvas(
+            {
+                let measured = measured.clone();
+                move |bounds, _, _| measured.set(bounds.size.width)
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+    )
+    .child(
+        resize_handle(
+            id,
+            label,
+            Axis::Horizontal,
+            move || measured.get(),
+            cx,
+            move |view, width, cx| {
+                view.column_widths[column as usize] =
+                    Some(width.clamp(minimum, minimum.max(px(max))));
+                cx.notify();
+            },
+        )
+        .absolute()
+        .right_0()
+        .top_0(),
+    )
 }
 
 fn incoming_lane(segment: &Segment) -> Option<usize> {
@@ -574,27 +657,39 @@ fn incoming_lane(segment: &Segment) -> Option<usize> {
 }
 
 fn render_history(
+    history_view: &HistoryView,
     history: Arc<History>,
-    scroll: &ViewportScroll,
     (compact, narrow): (bool, bool),
-    reference_labels: ReferenceLabels,
-    selected: Option<usize>,
-    view: WeakEntity<HistoryView>,
+    cx: &Context<HistoryView>,
     (working_tree, wip_index): (usize, usize),
 ) -> AnyElement {
-    let graph_width = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count().max(1) as f32);
-    let id_width = if narrow { px(0.) } else { px(ID_WIDTH) };
-    let refs_width = if narrow { px(108.) } else { px(157.) };
+    let graph_floor = px(GRAPH_PADDING * 2.0 + LANE_WIDTH * history.lane_count().max(1) as f32);
+    let widths = history_view.column_widths;
+    let reference_labels = history_view.reference_labels.clone();
+    let selected = history_view.selected;
+    let scroll = &history_view.scroll;
+    let width = |column: Column, default| widths[column as usize].unwrap_or(px(default));
+    let subject_floor = px(if narrow { 85. } else { 120. });
     let columns = HistoryColumns {
-        refs_width,
-        graph_width,
-        id_width,
-        compact,
+        refs_width: width(Column::References, if narrow { 108. } else { 157. }),
+        graph_width: width(Column::Graph, 0.).max(graph_floor),
+        id_width: if narrow {
+            px(0.)
+        } else {
+            width(Column::Commit, ID_WIDTH)
+        },
+        subject_width: widths[Column::Subject as usize].map(|width| width.max(subject_floor)),
+        author_width: if compact {
+            px(0.)
+        } else {
+            width(Column::Author, AUTHOR_WIDTH)
+        },
     };
-    let author_width = if compact { 0.0 } else { AUTHOR_WIDTH };
+    let view = cx.weak_entity();
     scroll
         .viewport("history-viewport", "Commit history", ROW_HEIGHT)
         .overflow_x_scroll()
+        .track_scroll(&history_view.horizontal_scroll)
         .on_key_down({
             let view = view.clone();
             move |event, window, cx| {
@@ -616,10 +711,12 @@ fn render_history(
                 .flex_col()
                 .size_full()
                 .min_w(
-                    refs_width
-                        + graph_width
-                        + id_width
-                        + px(author_width + RAIL_WIDTH + if narrow { 85. } else { 120. }),
+                    columns.refs_width
+                        + columns.graph_width
+                        + columns.id_width
+                        + columns.subject_width.unwrap_or(subject_floor)
+                        + columns.author_width
+                        + px(RAIL_WIDTH),
                 )
                 .child(
                     div()
@@ -631,15 +728,41 @@ fn render_history(
                         .border_color(rgb(DIVIDER))
                         .text_xs()
                         .text_color(rgb(SECONDARY))
-                        .child(div().w(refs_width).pl_2().child("Refs"))
-                        .child(div().w(graph_width).pl_4().child("Graph"))
+                        .child(column_header(
+                            Column::References,
+                            Some(columns.refs_width),
+                            px(72.),
+                            cx,
+                        ))
+                        .child(column_header(
+                            Column::Graph,
+                            Some(columns.graph_width),
+                            graph_floor,
+                            cx,
+                        ))
                         .when(!narrow, |header| {
-                            header.child(div().w(id_width).child("Commit"))
+                            header.child(column_header(
+                                Column::Commit,
+                                Some(columns.id_width),
+                                px(62.),
+                                cx,
+                            ))
                         })
-                        .child(div().flex_1().child("Subject"))
+                        .child(column_header(
+                            Column::Subject,
+                            columns.subject_width,
+                            subject_floor,
+                            cx,
+                        ))
                         .when(!compact, |header| {
-                            header.child(div().w(px(AUTHOR_WIDTH + RAIL_WIDTH)).child("Author"))
-                        }),
+                            header.child(column_header(
+                                Column::Author,
+                                Some(columns.author_width),
+                                px(72.),
+                                cx,
+                            ))
+                        })
+                        .child(div().w(px(RAIL_WIDTH)).flex_shrink_0()),
                 )
                 .child(
                     div()
@@ -834,19 +957,29 @@ fn render_working_tree(
                 ),
         )
         .child(div().flex_shrink_0().w(columns.id_width))
-        .child(div().min_w_0().truncate().text_sm().child("Working Tree"))
-        .when(columns.id_width > px(0.), |row| {
-            row.child(
-                div()
-                    .pl_2()
-                    .text_xs()
-                    .text_color(rgb(SECONDARY))
-                    .child(format!(
-                        "{paths} changed {}",
-                        if paths == 1 { "path" } else { "paths" }
-                    )),
-            )
-        })
+        .child(subject_cell(
+            div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .overflow_hidden()
+                .child(div().truncate().text_sm().child("Working Tree"))
+                .when(columns.id_width > px(0.), |subject| {
+                    subject.child(
+                        div()
+                            .min_w_0()
+                            .pl_2()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(SECONDARY))
+                            .child(format!(
+                                "{paths} changed {}",
+                                if paths == 1 { "path" } else { "paths" }
+                            )),
+                    )
+                }),
+            columns.subject_width,
+        ))
         .on_click(move |_, _, cx| click(cx))
         .on_key_down(move |event, window, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -869,7 +1002,8 @@ fn render_row(
     let HistoryColumns {
         graph_width,
         id_width,
-        compact,
+        subject_width,
+        author_width,
         ..
     } = columns;
     let commit = &row.commit;
@@ -968,11 +1102,11 @@ fn render_row(
                     ),
             )
         })
-        .child(
+        .child(subject_cell(
             div()
                 .flex()
                 .items_center()
-                .flex_1()
+                .overflow_hidden()
                 .min_w_0()
                 .gap_2()
                 .pr_3()
@@ -988,11 +1122,12 @@ fn render_row(
                         .truncate()
                         .child(display_text(commit.subject.clone())),
                 ),
-        )
-        .when(!compact, |row| {
+            subject_width,
+        ))
+        .when(author_width > px(0.), |row| {
             row.child(
                 div()
-                    .w(px(AUTHOR_WIDTH))
+                    .w(author_width)
                     .flex_shrink_0()
                     .truncate()
                     .text_color(rgb(SECONDARY))
