@@ -31,7 +31,7 @@ Use the preview URL in Android Chrome and follow the browser checklist below. Ve
 1. Compare the build label with the pull request head. Open **Merge demo** in Android Chrome. In portrait, swipe the history and check the curves, merge junctions, and circular author initials.
 2. Open **Refs**. Check that `main` is marked **Current**. Expand **Tags** and tap `v0.1.0` to reveal its commit. Try **Back** from the reference view and scroll the graph again. In the graph’s **Refs** column, tap the current branch or **+2** on the first commit to show all three references at its tip.
 3. Tap a commit and select `src/viewport.toml` from its changed files. Scroll the diff and open **File history**. Use **Back to diff**, **Back to files**, and **Back**. The selected commit should still be highlighted and the graph should return to its previous scroll position.
-4. Rotate to landscape while a commit or diff is open. Selection and the destination should carry over. On a wide screen, resize or collapse the side panes and try the split diff's **Expand** and **Restore**.
+4. Rotate to landscape while a commit or diff is open. Selection and the destination should carry over. At 740 logical pixels or wider, confirm that the file list stays at the right of the full-height diff. Switch files directly from that list. With a mouse or keyboard, resize the side panes and history columns. Drag the horizontal divider inside commit details to adjust the metadata height.
 5. Switch to **Empty demo** and confirm there are no commits or local branches. Switch back to **Merge demo** to return to the sample graph.
 
 The reference name filter accepts hardware keyboard input. The group list and its references can be explored by touch.
@@ -41,7 +41,7 @@ The browser check covers the shared views and fixture behavior. Use the [Windows
 ## Review the working tree on Android
 
 1. Tap the **WIP** row above HEAD, or open **Changes** from History. The practice checkout starts with one staged file, one unstaged file, and one untracked file.
-2. Tap **notes.txt** to inspect its added line. Tap **Back to changes**, then **Stage** beside that file. It appears under **Staged**. **Unstage** returns it to **Untracked**.
+2. Tap **notes.txt** to inspect its added line. Tap **Files** if the file list is hidden, then **Stage** beside that file. It appears under **Staged**. **Unstage** returns it to **Untracked**.
 3. Open **Actions**, choose **Commit**, edit the suggested message, and tap **Confirm Commit**. Only the staged entries disappear. Tap **Back to history** and verify that your commit subject appears above the previous HEAD.
 4. Choose **Stash changes** and confirm to reach a clean checkout. Go back to History and check that a **Stash** row now shows the saved changes. Select it to inspect its saved files, then reopen **Changes**. Choose **Merge**, use the suggested fixture branch, and confirm. Test **Abort**, or tap **Simulate resolution** and then **Continue**. The preview retains all changes in memory until reload.
 

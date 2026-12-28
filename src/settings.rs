@@ -63,7 +63,7 @@ fn parse(input: &str) -> Option<LayoutSettings> {
     }
     Some(LayoutSettings {
         reference_width: reference_width.clamp(172., 310.),
-        inspector_width: inspector_width.clamp(250., 420.),
+        inspector_width: inspector_width.clamp(250., 480.),
         show_references: lines.next()?.parse().ok()?,
         show_details: lines.next()?.parse().ok()?,
     })

@@ -11,7 +11,7 @@ use crate::domain::{
     operations::{Action, Area, FileChange, InProgress, Request, Status},
     rebase::Plan,
 };
-use gpui::{Context, Entity, IntoElement, Render, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Entity, IntoElement, Render, ScrollHandle, Window, div, prelude::*, px, rgb};
 use std::{collections::BTreeMap, sync::Arc};
 use text_field::TextField;
 
@@ -46,6 +46,7 @@ pub(super) struct Changes {
     input: Option<Entity<TextField>>,
     remote: String,
     selected: Option<FileChange>,
+    file_scroll: ScrollHandle,
     diff: Entity<DiffView>,
     resolver: Option<Entity<resolver::Resolver>>,
     drafts: BTreeMap<Vec<u8>, Entity<resolver::Resolver>>,
@@ -105,6 +106,7 @@ impl Changes {
             input: None,
             remote: String::new(),
             selected: None,
+            file_scroll: ScrollHandle::new(),
             diff: cx.new(DiffView::new),
             resolver: None,
             drafts: BTreeMap::new(),
@@ -155,7 +157,12 @@ impl Changes {
     }
 
     fn run_and_review(&mut self, request: Option<Mutation>, focus: bool, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy
+            || self
+                .resolver
+                .as_ref()
+                .is_some_and(|editor| editor.read(cx).busy())
+        {
             return;
         }
         self.overview();
@@ -356,7 +363,7 @@ impl Changes {
                 .all(|editor| editor.read(cx).can_leave())
     }
 
-    fn back_to_changes(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn back_to_changes(&mut self, cx: &mut Context<Self>) {
         if self.busy
             || self
                 .resolver
@@ -505,47 +512,23 @@ impl Changes {
         self.resolver = Some(resolver);
     }
 
-    fn conflict_files(&self, state: &Status, cx: &mut Context<Self>) -> impl IntoElement {
-        let files = state
-            .files
-            .iter()
-            .filter(|file| file.area == Area::Conflict);
-        div()
-            .id("conflict-files")
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .overflow_x_scroll()
-            .child(
-                control("conflicts-back", "Changes")
-                    .flex_shrink_0()
-                    .on_click(cx.listener(|view, _, _, cx| view.back_to_changes(cx))),
-            )
-            .children(files.enumerate().map(|(index, file)| {
-                let file = file.clone();
-                let selected = self.selected.as_ref() == Some(&file);
-                let name = String::from_utf8_lossy(
-                    file.path
-                        .rsplit(|&byte| byte == b'/')
-                        .next()
-                        .unwrap_or_default(),
-                )
-                .into_owned();
-                let dirty = self
-                    .drafts
-                    .get(&file.path)
-                    .is_some_and(|editor| !editor.read(cx).can_leave());
-                control(
-                    ("conflict-file", index),
-                    if dirty { format!("{name} •") } else { name },
-                )
-                .flex_shrink_0()
-                .when(selected, |row| row.bg(rgb(0x2b526c)))
-                .on_click(cx.listener(move |panel, _, _, cx| panel.open_file(file.clone(), cx)))
-            }))
+    pub(super) fn reviewing_file(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    pub(super) fn review(&self) -> gpui::AnyElement {
+        if let Some(resolver) = &self.resolver {
+            return resolver.clone().into_any_element();
+        }
+        match self.selected.as_ref().map(|file| file.area) {
+            Some(Area::Conflict) => div().p_3().child(self.note.clone()).into_any_element(),
+            Some(_) => self.diff.clone().into_any_element(),
+            None => div()
+                .p_3()
+                .text_sm()
+                .child("Select a changed file to view its diff.")
+                .into_any_element(),
+        }
     }
 
     fn choose(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -674,6 +657,7 @@ impl Changes {
         let start = self.page * PAGE;
         let mut list = div()
             .id("changes-files")
+            .track_scroll(&self.file_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -703,6 +687,17 @@ impl Changes {
             for (index, file) in files {
                 let file = file.clone();
                 let path = String::from_utf8_lossy(&file.path).into_owned();
+                let selected = self.selected.as_ref() == Some(&file);
+                let dirty = area == Area::Conflict
+                    && self
+                        .drafts
+                        .get(&file.path)
+                        .is_some_and(|editor| !editor.read(cx).can_leave());
+                let label = if dirty {
+                    format!("{path} •")
+                } else {
+                    path.clone()
+                };
                 list = list.child(
                     div()
                         .flex()
@@ -718,8 +713,10 @@ impl Changes {
                                 .child(file.code.to_string()),
                         )
                         .child(
-                            control(("view-work-file", index), path.clone())
+                            control(("view-work-file", index), label)
                                 .flex_1()
+                                .aria_selected(selected)
+                                .when(selected, |row| row.bg(rgb(0x2b526c)))
                                 .aria_label(format!("Review {path}"))
                                 .on_click(cx.listener({
                                     let file = file.clone();
@@ -784,11 +781,6 @@ impl Render for Changes {
                 })
             })
             .unwrap_or_default();
-        if let (Some(editor), Some(state)) = (self.resolver.clone(), self.state.clone()) {
-            return panel
-                .child(self.conflict_files(&state, cx))
-                .child(div().flex_1().min_h_0().child(editor));
-        }
         panel = panel.child(
             div()
                 .flex_shrink_0()
@@ -822,25 +814,6 @@ impl Render for Changes {
                     .overflow_y_scroll()
                     .child(self.form(action, &state, cx)),
             );
-        }
-        if self.selected.is_some() {
-            return panel
-                .child(
-                    control("back-files", "Back to changes").on_click(cx.listener(
-                        |v, _, _, cx| {
-                            v.back_to_changes(cx);
-                        },
-                    )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .children(self.resolver.clone())
-                        .when(self.resolver.is_none() && !self.busy, |body| {
-                            body.child(self.diff.clone())
-                        }),
-                );
         }
         if self.form.is_none() && !self.menu && Action::Continue.available(&state) {
             let label = match state.operation {

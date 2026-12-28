@@ -1,13 +1,14 @@
 use std::rc::Rc;
 
 use gpui::{
-    Context, Entity, EventEmitter, IntoElement, Render, ScrollHandle, Window, div, point,
-    prelude::*, px, rgb, uniform_list,
+    Context, Div, Entity, EventEmitter, IntoElement, Pixels, Render, ScrollHandle, Window, div,
+    point, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::editor::conflict::{Conflict, Draft, Region, blocks, contains_markers, line_at};
 
 use super::{control, text_field::TextField};
+use crate::ui::splitter::{Axis, resize_handle};
 
 pub(super) enum ResolutionEvent {
     Staged,
@@ -28,6 +29,7 @@ pub(super) struct Resolver {
     saved_draft: Draft,
     output_scroll: ScrollHandle,
     source_scroll: gpui::UniformListScrollHandle,
+    sources_height: Option<Pixels>,
     saved_once: bool,
     busy: bool,
     message: String,
@@ -86,6 +88,7 @@ impl Resolver {
             model,
             output_scroll: ScrollHandle::new(),
             source_scroll: gpui::UniformListScrollHandle::new(),
+            sources_height: None,
             saved_once: false,
             busy: false,
             message: String::new(),
@@ -279,7 +282,12 @@ impl Resolver {
         self.message.clear();
     }
 
-    fn sources(&self, active: Option<&Region>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sources(
+        &self,
+        active: Option<&Region>,
+        max_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> (Div, Pixels) {
         let sources = self.source_lines.clone();
         let ranges = active.map_or([None, None], |region| region.source_rows.clone());
         let offsets = ranges.each_ref().map(|range| {
@@ -320,11 +328,15 @@ impl Resolver {
         } else {
             64.
         };
+        let height = self
+            .sources_height
+            .unwrap_or(px(header_height + rows.clamp(2, 7) as f32 * 25.))
+            .clamp(px(105.), max_height);
         let view = cx.weak_entity();
-        div()
+        let sources_panel = div()
             .flex()
             .flex_col()
-            .h(px(header_height + rows.clamp(2, 7) as f32 * 25.))
+            .h(height)
             .flex_shrink_0()
             .rounded_md()
             .overflow_hidden()
@@ -509,7 +521,8 @@ impl Resolver {
                 .track_scroll(&self.source_scroll)
                 .flex_1()
                 .min_h_0(),
-            )
+            );
+        (sources_panel, height)
     }
 
     fn base(&self) -> impl IntoElement {
@@ -530,7 +543,7 @@ impl Resolver {
 }
 
 impl Render for Resolver {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let region = self.model.regions.get(self.selected);
         let count = self.model.regions.len();
         let unresolved = self.model.unresolved();
@@ -551,6 +564,8 @@ impl Render for Resolver {
                     self.message.clone()
                 }
             });
+        let max_sources = (window.viewport_size().height * 0.47).max(px(105.));
+        let (sources, sources_height) = self.sources(region, max_sources, cx);
         let editor = div()
             .id("conflict-editor")
             .size_full()
@@ -566,7 +581,18 @@ impl Render for Resolver {
                     .text_sm()
                     .child(self.path.clone()),
             )
-            .child(self.sources(region, cx))
+            .child(sources)
+            .child(resize_handle(
+                "conflict-sources-splitter",
+                "Resize conflict sources",
+                Axis::Vertical,
+                move || sources_height,
+                cx,
+                move |view, size, cx| {
+                    view.sources_height = Some(size.clamp(px(105.), max_sources));
+                    cx.notify();
+                },
+            ))
             .child(
                 div()
                     .flex_shrink_0()

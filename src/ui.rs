@@ -8,11 +8,12 @@ mod inspection;
 mod rebase;
 #[cfg(not(target_arch = "wasm32"))]
 mod repository;
+mod splitter;
 mod viewport_scroll;
 
 use gpui::{
-    Context, Div, ElementId, Entity, Focusable, IntoElement, MouseButton, Render, Role, Stateful,
-    Window, div, prelude::*, px, rgb,
+    Context, Div, ElementId, Entity, Focusable, IntoElement, MouseButton, Pixels, Render, Role,
+    Stateful, Subscription, Window, div, prelude::*, px, rgb,
 };
 
 use branches::BranchesView;
@@ -24,6 +25,7 @@ use inspection::{Destination, Inspection, PlanRebase};
 use rebase::{RebasePlanner, StartRebase};
 #[cfg(not(target_arch = "wasm32"))]
 use repository::RepositoryBar;
+use splitter::Axis;
 
 #[cfg(target_arch = "wasm32")]
 const MONOSPACE_FONT: &str = "Lilex";
@@ -39,10 +41,17 @@ enum ResizePane {
     Inspector,
 }
 
+#[derive(Clone, Copy)]
+struct PaneResize {
+    pane: ResizePane,
+    start: Pixels,
+    width: Pixels,
+    limit: Pixels,
+}
+
 pub(crate) struct WorkspaceView {
     repository: Entity<RepositoryBar>,
-    changes: Option<Entity<changes::Changes>>,
-    changes_open: bool,
+    changes: Option<(Entity<changes::Changes>, Subscription)>,
     history: Entity<HistoryView>,
     inspection: Entity<Inspection>,
     rebase: Option<Entity<RebasePlanner>>,
@@ -52,7 +61,7 @@ pub(crate) struct WorkspaceView {
     compact_references: bool,
     reference_width: f32,
     inspector_width: f32,
-    resizing: Option<ResizePane>,
+    resizing: Option<PaneResize>,
     #[cfg(not(target_arch = "wasm32"))]
     settings_changed: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -155,17 +164,16 @@ impl WorkspaceView {
                         return;
                     };
                     let plan = request.0.clone();
-                    view.changes =
-                        Some(cx.new(|cx| changes::Changes::new_for_rebase(root, plan, cx)));
+                    let panel = cx.new(|cx| changes::Changes::new_for_rebase(root, plan, cx));
+                    view.show_changes(panel, cx);
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     let panel = view.repository.update(cx, |bar, cx| bar.changes(cx));
                     panel.update(cx, |panel, cx| panel.start_rebase(request.0.clone(), cx));
-                    view.changes = Some(panel);
+                    view.show_changes(panel, cx);
                 }
                 view.rebase = None;
-                view.changes_open = true;
                 cx.notify();
             })
             .detach();
@@ -197,7 +205,6 @@ impl WorkspaceView {
         }
         Self {
             changes: None,
-            changes_open: false,
             repository,
             history,
             inspection,
@@ -224,13 +231,19 @@ impl WorkspaceView {
             let Some(root) = self.repository.read(cx).active_root() else {
                 return;
             };
-            self.changes = Some(cx.new(|cx| changes::Changes::new(root, cx)));
+            let panel = cx.new(|cx| changes::Changes::new(root, cx));
+            self.show_changes(panel, cx);
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.changes = Some(self.repository.update(cx, |bar, cx| bar.changes(cx)));
+            let panel = self.repository.update(cx, |bar, cx| bar.changes(cx));
+            self.show_changes(panel, cx);
         }
-        self.changes_open = true;
+    }
+
+    fn show_changes(&mut self, panel: Entity<changes::Changes>, cx: &mut Context<Self>) {
+        let subscription = cx.observe(&panel, |_, _, cx| cx.notify());
+        self.changes = Some((panel, subscription));
         cx.notify();
     }
 
@@ -238,13 +251,13 @@ impl WorkspaceView {
         if self
             .changes
             .as_ref()
-            .is_some_and(|view| !view.read(cx).can_leave(cx))
+            .is_some_and(|(view, _)| !view.read(cx).can_leave(cx))
         {
             return;
         }
         let panel = self.changes.take();
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(panel) = panel {
+        if let Some((panel, _)) = panel {
             let panel = panel.read(cx);
             let status = panel.snapshot();
             let refresh = panel.changed
@@ -264,12 +277,19 @@ impl WorkspaceView {
             self.repository
                 .update(cx, |bar, cx| bar.sync_graph(true, cx));
         }
-        self.changes_open = false;
         self.history.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((panel, _)) = &self.changes {
+            if panel.read(cx).reviewing_file() {
+                panel.update(cx, |panel, cx| panel.back_to_changes(cx));
+            } else {
+                self.close_changes(window, cx);
+            }
+            return;
+        }
         if !std::mem::take(&mut self.compact_references) {
             self.inspection
                 .update(cx, |inspection, cx| inspection.back(cx));
@@ -278,37 +298,63 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn splitter(&self, pane: ResizePane, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (id, label, sign) = match pane {
+    fn splitter(
+        &self,
+        pane: ResizePane,
+        width: Pixels,
+        limit: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (id, label, direction) = match pane {
             ResizePane::References => ("reference-splitter", "Resize references", 1.),
-            ResizePane::Inspector => ("inspector-splitter", "Resize commit details", -1.),
+            ResizePane::Inspector => ("inspector-splitter", "Resize file panel", -1.),
         };
-        div()
-            .id(id)
-            .aria_label(label)
-            .tab_stop(true)
-            .w(px(5.))
-            .h_full()
-            .flex_shrink_0()
-            .bg(rgb(BORDER_COLOR))
-            .hover(|style| style.bg(rgb(0x79b8ff)))
-            .focus_visible(|style| style.bg(rgb(0x79b8ff)))
+        splitter::handle(id, label, Axis::Horizontal)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |view, _, _, _| view.resizing = Some(pane)),
+                cx.listener(move |view, event: &gpui::MouseDownEvent, _, _| {
+                    view.resizing = Some(PaneResize {
+                        pane,
+                        width,
+                        limit,
+                        start: event.position.x,
+                    });
+                }),
             )
-            .on_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, _, cx| {
-                let step = match event.keystroke.key.as_str() {
-                    "left" => -16.,
-                    "right" => 16.,
-                    _ => return,
-                };
-                let width = match pane {
-                    ResizePane::References => view.reference_width,
-                    ResizePane::Inspector => view.inspector_width,
-                };
-                view.set_width(pane, width + step * sign, cx);
-            }))
+            .on_key_down(
+                cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                    if let Some(step) = Axis::Horizontal.step(&event.keystroke.key) {
+                        view.set_width(pane, (width + step * direction).min(limit), cx);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        view.save_layout(cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+    }
+
+    fn inspector_pane(
+        &self,
+        width: Pixels,
+        limit: Pixels,
+        content: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .h_full()
+            .flex_shrink_0()
+            .child(self.splitter(ResizePane::Inspector, width, limit, cx))
+            .child(
+                div()
+                    .h_full()
+                    .w(width)
+                    .flex_shrink_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(content),
+            )
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -345,10 +391,11 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn set_width(&mut self, pane: ResizePane, width: f32, cx: &mut Context<Self>) {
+    fn set_width(&mut self, pane: ResizePane, width: Pixels, cx: &mut Context<Self>) {
+        let width = f32::from(width);
         match pane {
             ResizePane::References => self.reference_width = width.clamp(172., 310.),
-            ResizePane::Inspector => self.inspector_width = width.clamp(250., 420.),
+            ResizePane::Inspector => self.inspector_width = width.clamp(250., 480.),
         }
         cx.notify();
     }
@@ -374,23 +421,6 @@ impl Render for WorkspaceView {
                 .child(div().min_h_0().flex_1().child(planner))
                 .into_any_element();
         }
-        if self.changes_open
-            && let Some(changes) = self.changes.clone()
-        {
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .bg(rgb(0x11161d))
-                .text_color(rgb(0xeaf0f8))
-                .child(div().p_1().child(
-                    control("close-working-tree", "Back to history").on_click(
-                        cx.listener(|view, _, window, cx| view.close_changes(window, cx)),
-                    ),
-                ))
-                .child(div().min_h_0().flex_1().child(changes))
-                .into_any_element();
-        }
         #[cfg(not(target_arch = "wasm32"))]
         let can_open_changes = self.repository.read(cx).active_root().is_some();
         #[cfg(target_arch = "wasm32")]
@@ -398,130 +428,62 @@ impl Render for WorkspaceView {
         let size = window.viewport_size();
         let desktop = size.width >= px(950.);
         let side = size.width >= px(665.);
+        let split_review = size.width >= px(740.);
+        let reference_limit = size.width * 0.33;
+        let inspector_limit = size.width * 0.44;
+        let reference_width = px(self.reference_width).min(reference_limit);
+        let inspector_width = px(self.inspector_width).min(inspector_limit);
+        let changes = self.changes.as_ref().map(|(view, _)| view.clone());
+        let worktree = changes.is_some();
+        let reviewing_work = changes
+            .as_ref()
+            .is_some_and(|panel| panel.read(cx).reviewing_file());
         let inspection = self.inspection.read(cx);
         let route = inspection.destination;
-        let expanded = inspection.expanded;
-        let file_history_panel = (route == Destination::FileHistory)
-            .then(|| inspection.file_history_panel().into_any_element());
-        let diff = inspection.diff.clone();
-        let diff_open = matches!(route, Destination::Diff | Destination::FileHistory);
-        let full_diff = diff_open && (!desktop || expanded || size.height < px(490.));
-        let compact_commit = !desktop && route == Destination::Commit;
-        let compact_refs = !side && self.compact_references;
-        let sidebar = side && self.show_references && !full_diff && !compact_commit;
-        let show_right = desktop && self.show_details && !full_diff;
-        let show_graph = !compact_refs && !compact_commit && !full_diff;
-        let title = if compact_refs {
+        let commit_diff =
+            matches!(route, Destination::Diff | Destination::FileHistory) && !worktree;
+        let compact_commit = !desktop && route == Destination::Commit && !worktree;
+        let compact_refs = !side && self.compact_references && !worktree;
+        let show_graph = !compact_refs && !compact_commit && !commit_diff && !worktree;
+        let sidebar = side && self.show_references && show_graph;
+        let show_right = (split_review && (commit_diff || worktree))
+            || (desktop && self.show_details && show_graph);
+        let title = if worktree {
+            "Working tree"
+        } else if compact_refs {
             "References"
         } else {
             match route {
                 Destination::Commit if compact_commit && inspection.stash => "Stash details",
                 Destination::Commit if compact_commit => "Commit details",
-                Destination::Diff if full_diff => "File diff",
-                Destination::FileHistory if full_diff => "File history",
+                Destination::Diff => "File diff",
+                Destination::FileHistory => "File history",
                 _ => "History",
             }
         };
-
-        let references = || {
-            div()
-                .size_full()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .bg(rgb(PANE_COLOR))
-                .when(!compact_refs, |panel| {
-                    panel.child(
-                        div()
-                            .px_4()
-                            .py_3()
-                            .text_sm()
-                            .text_color(rgb(0x9baec3))
-                            .child("References"),
-                    )
-                })
-                .child(self.branches.clone())
+        let primary = if let Some(changes) = &changes {
+            if split_review || reviewing_work {
+                changes.read(cx).review()
+            } else {
+                changes.clone().into_any_element()
+            }
+        } else if commit_diff {
+            if route == Destination::FileHistory {
+                inspection.file_history_panel().into_any_element()
+            } else {
+                inspection.diff.clone().into_any_element()
+            }
+        } else if compact_refs {
+            references_panel(self.branches.clone(), false).into_any_element()
+        } else if compact_commit {
+            self.inspection.clone().into_any_element()
+        } else {
+            self.history.clone().into_any_element()
         };
-
-        let graph_and_details = div()
-            .flex()
-            .size_full()
-            .min_h_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(self.history.clone()),
-            )
-            .when(show_right, |row| {
-                row.child(self.splitter(ResizePane::Inspector, cx)).child(
-                    div()
-                        .h_full()
-                        .w(px(self.inspector_width).min(size.width * 0.32))
-                        .flex_shrink_0()
-                        .child(self.inspection.clone()),
-                )
-            });
-
-        let diff_panel =
-            div()
-                .size_full()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_1()
-                        .bg(rgb(PANE_COLOR))
-                        .child(
-                            control(
-                                "close-diff",
-                                if route == Destination::FileHistory {
-                                    "Back to diff"
-                                } else {
-                                    "Back to files"
-                                },
-                            )
-                            .on_click(cx.listener(|view, _, window, cx| view.back(window, cx))),
-                        )
-                        .when(route == Destination::Diff, |bar| {
-                            bar.child(control("file-history", "File history").on_click(
-                                cx.listener(|view, _, _, cx| {
-                                    view.inspection
-                                        .update(cx, |panel, cx| panel.open_file_history(cx))
-                                }),
-                            ))
-                        })
-                        .when(desktop && route == Destination::Diff, |bar| {
-                            bar.child(
-                                control("expand-diff", if expanded { "Restore" } else { "Expand" })
-                                    .ml_auto()
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.inspection.update(cx, |panel, cx| {
-                                            panel.expanded = !panel.expanded;
-                                            cx.notify();
-                                        })
-                                    })),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(file_history_panel.unwrap_or_else(|| diff.into_any_element())),
-                );
+        let right = changes.map_or_else(
+            || self.inspection.clone().into_any_element(),
+            |panel| panel.into_any_element(),
+        );
 
         let reference_action = if sidebar || compact_refs {
             "Hide refs"
@@ -543,6 +505,40 @@ impl Render for WorkspaceView {
                     control("back-to-graph", "Back")
                         .on_click(cx.listener(|view, _, window, cx| view.back(window, cx))),
                 )
+            })
+            .when(worktree, |bar| {
+                bar.child(
+                    control("close-working-tree", "Back to history").on_click(
+                        cx.listener(|view, _, window, cx| view.close_changes(window, cx)),
+                    ),
+                )
+                .when(!split_review && reviewing_work, |bar| {
+                    bar.child(
+                        control("working-files", "Files")
+                            .on_click(cx.listener(|view, _, window, cx| view.back(window, cx))),
+                    )
+                })
+            })
+            .when(commit_diff, |bar| {
+                let label = match route {
+                    Destination::FileHistory => "Back to diff",
+                    _ if desktop => "Back to history",
+                    _ => "Back to files",
+                };
+                bar.child(
+                    control("close-diff", label)
+                        .on_click(cx.listener(|view, _, window, cx| view.back(window, cx))),
+                )
+                .when(route == Destination::Diff, |bar| {
+                    bar.child(
+                        control("file-history", "File history").on_click(cx.listener(
+                            |view, _, _, cx| {
+                                view.inspection
+                                    .update(cx, |panel, cx| panel.open_file_history(cx));
+                            },
+                        )),
+                    )
+                })
             })
             .when(show_graph, |bar| {
                 bar.child(
@@ -618,12 +614,17 @@ impl Render for WorkspaceView {
             }))
             .on_mouse_move(
                 cx.listener(move |view, event: &gpui::MouseMoveEvent, _, cx| {
-                    if let Some(pane) = view.resizing {
-                        let width = match pane {
-                            ResizePane::References => event.position.x,
-                            ResizePane::Inspector => size.width - event.position.x,
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        view.resizing = None;
+                        return;
+                    }
+                    if let Some(drag) = view.resizing {
+                        let delta = event.position.x - drag.start;
+                        let width = match drag.pane {
+                            ResizePane::References => drag.width + delta,
+                            ResizePane::Inspector => drag.width - delta,
                         };
-                        view.set_width(pane, f32::from(width), cx);
+                        view.set_width(drag.pane, width.min(drag.limit), cx);
                     }
                 }),
             )
@@ -638,7 +639,7 @@ impl Render for WorkspaceView {
                     }
                 }),
             )
-            .child(self.repository.clone())
+            .when(!worktree, |layout| layout.child(self.repository.clone()))
             .child(toolbar)
             .child(
                 div()
@@ -650,11 +651,16 @@ impl Render for WorkspaceView {
                         body.child(
                             div()
                                 .h_full()
-                                .w(px(self.reference_width).min(size.width * 0.28))
+                                .w(reference_width)
                                 .flex_shrink_0()
-                                .child(references()),
+                                .child(references_panel(self.branches.clone(), true)),
                         )
-                        .child(self.splitter(ResizePane::References, cx))
+                        .child(self.splitter(
+                            ResizePane::References,
+                            reference_width,
+                            reference_limit,
+                            cx,
+                        ))
                     })
                     .child(
                         div()
@@ -662,37 +668,35 @@ impl Render for WorkspaceView {
                             .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .children(compact_refs.then(references))
-                            .children(compact_commit.then(|| self.inspection.clone()))
-                            .when(show_graph, |main| {
-                                main.child(
-                                    div()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .overflow_hidden()
-                                        .child(graph_and_details),
-                                )
-                            })
-                            .when(diff_open, |main| {
-                                main.child(
-                                    div()
-                                        .min_h_0()
-                                        .overflow_hidden()
-                                        .when(full_diff, |panel| panel.flex_1())
-                                        .when(!full_diff, |panel| {
-                                            panel.flex_shrink_0().h(size.height * 0.38)
-                                        })
-                                        .border_t_1()
-                                        .border_color(rgb(BORDER_COLOR))
-                                        .child(diff_panel),
-                                )
-                            }),
-                    ),
+                            .child(primary),
+                    )
+                    .when(show_right, |body| {
+                        body.child(self.inspector_pane(inspector_width, inspector_limit, right, cx))
+                    }),
             )
             .into_any_element()
     }
+}
+
+fn references_panel(branches: Entity<BranchesView>, show_heading: bool) -> Div {
+    div()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(PANE_COLOR))
+        .when(show_heading, |panel| {
+            panel.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(rgb(0x9baec3))
+                    .child("References"),
+            )
+        })
+        .child(branches)
 }
 
 fn control(id: impl Into<ElementId>, label: impl Into<gpui::SharedString>) -> Stateful<Div> {
